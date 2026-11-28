@@ -50,11 +50,17 @@ object TemplateRenderer {
             SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
         }
         val simLabel = when {
-            context.subscriptionId in 0..1 -> "SIM ${context.subscriptionId + 1}"
-            context.subscriptionId > 1 -> "订阅#${context.subscriptionId}"
+            simSnapshot != null && simSnapshot.slotIndex >= 0 ->
+                simSnapshot.description.ifBlank { "SIM ${simSnapshot.slotIndex + 1}" }
+            context.subscriptionId in 1..2 -> "SIM ${context.subscriptionId}"
+            context.subscriptionId > 2 -> "订阅#${context.subscriptionId}"
             else -> "未知接收卡"
         }
-        val simIndex = if (context.subscriptionId in 0..1) (context.subscriptionId + 1).toString() else ""
+        val simIndex = when {
+            simSnapshot != null && simSnapshot.slotIndex >= 0 -> (simSnapshot.slotIndex + 1).toString()
+            context.subscriptionId in 1..2 -> context.subscriptionId.toString()
+            else -> ""
+        }
 
         return PLACEHOLDER_REGEX.replace(template) { match ->
             when (match.value) {

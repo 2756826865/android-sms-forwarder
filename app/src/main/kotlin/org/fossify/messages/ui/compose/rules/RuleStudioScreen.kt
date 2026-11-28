@@ -104,6 +104,7 @@ fun RuleStudioScreen(
             }
         )
     }
+    var hasUnsavedEdits by remember { mutableStateOf(false) }
     val ruleRepository = remember { org.fossify.messages.forwarding.repository.RuleRepository.getInstance(context) }
     val currentRulesList by ruleRepository.rulesFlow.collectAsState()
     var rulesMasterEnabled by remember { mutableStateOf(ruleRepository.isRulesEnabled()) }
@@ -113,9 +114,11 @@ fun RuleStudioScreen(
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
                 ruleRepository.refresh()
                 rulesMasterEnabled = ruleRepository.isRulesEnabled()
-                currentMode = config.templateMode
-                if (config.customTemplate.isNotBlank()) {
-                    customTemplateText = config.customTemplate
+                if (!hasUnsavedEdits) {
+                    currentMode = config.templateMode
+                    if (config.customTemplate.isNotBlank()) {
+                        customTemplateText = config.customTemplate
+                    }
                 }
             }
         }
@@ -184,7 +187,6 @@ fun RuleStudioScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .then(if (embeddedTemplateOnly) Modifier else Modifier.statusBarsPadding())
         ) {
             // 顶部 Header
             if (!embeddedTemplateOnly) Row(
@@ -298,7 +300,12 @@ fun RuleStudioScreen(
                                         TemplatePresetCard(
                                             preset = p1,
                                             isSelected = currentMode == p1.mode,
-                                            onClick = { currentMode = p1.mode },
+                                            onClick = {
+                                                if (currentMode != p1.mode) {
+                                                    currentMode = p1.mode
+                                                    hasUnsavedEdits = true
+                                                }
+                                            },
                                             modifier = Modifier.weight(1f)
                                         )
 
@@ -307,7 +314,12 @@ fun RuleStudioScreen(
                                             TemplatePresetCard(
                                                 preset = p2,
                                                 isSelected = currentMode == p2.mode,
-                                                onClick = { currentMode = p2.mode },
+                                                onClick = {
+                                                    if (currentMode != p2.mode) {
+                                                        currentMode = p2.mode
+                                                        hasUnsavedEdits = true
+                                                    }
+                                                },
                                                 modifier = Modifier.weight(1f)
                                             )
                                         } else {
@@ -350,6 +362,7 @@ fun RuleStudioScreen(
                                                     TextButton(
                                                         onClick = {
                                                             customTemplateText += tag
+                                                            hasUnsavedEdits = true
                                                         },
                                                         contentPadding = PaddingValues(horizontal = 2.dp, vertical = 0.dp),
                                                         modifier = Modifier.fillMaxSize()
@@ -377,7 +390,10 @@ fun RuleStudioScreen(
 
                                 OutlinedTextField(
                                     value = customTemplateText,
-                                    onValueChange = { customTemplateText = it },
+                                    onValueChange = {
+                                        customTemplateText = it
+                                        hasUnsavedEdits = true
+                                    },
                                     label = { Text("自定义模板表达式") },
                                     shape = RoundedCornerShape(16.dp),
                                     colors = OutlinedTextFieldDefaults.colors(
@@ -399,6 +415,7 @@ fun RuleStudioScreen(
                                     if (currentMode == MultiForwardConfig.TEMPLATE_CUSTOM) {
                                         config.customTemplate = customTemplateText
                                     }
+                                    hasUnsavedEdits = false
                                     Toast.makeText(context, "转发模板配置已保存成功并即时生效！", Toast.LENGTH_SHORT).show()
                                 },
                                 modifier = Modifier

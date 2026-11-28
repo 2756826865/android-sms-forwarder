@@ -28,7 +28,6 @@ import org.fossify.messages.extensions.toArrayList
 import org.fossify.messages.helpers.BlockedKeywordsExporter
 import org.fossify.messages.helpers.BlockedKeywordsImporter
 import java.io.FileOutputStream
-import java.io.OutputStream
 
 class ManageBlockedKeywordsActivity : SimpleActivity(), RefreshRecyclerViewListener {
 
@@ -90,13 +89,8 @@ class ManageBlockedKeywordsActivity : SimpleActivity(), RefreshRecyclerViewListe
 
     private val createDocument =
         registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
-            try {
-                val outputStream = uri?.let { contentResolver.openOutputStream(it) }
-                if (outputStream != null) {
-                    exportBlockedKeywordsTo(outputStream)
-                }
-            } catch (e: Exception) {
-                showErrorToast(e)
+            if (uri != null) {
+                exportBlockedKeywordsTo(uri)
             }
         }
 
@@ -124,7 +118,14 @@ class ManageBlockedKeywordsActivity : SimpleActivity(), RefreshRecyclerViewListe
 
     private fun tryImportBlockedKeywordsFromFile(uri: Uri) {
         when (uri.scheme) {
-            "file" -> importBlockedKeywords(uri.path!!)
+            "file" -> {
+                val path = uri.path
+                if (path.isNullOrBlank()) {
+                    toast(org.fossify.commons.R.string.invalid_file_format)
+                    return
+                }
+                importBlockedKeywords(path)
+            }
             "content" -> {
                 val tempFile = getTempFile("blocked", "blocked_keywords.txt")
                 if (tempFile == null) {
@@ -133,10 +134,17 @@ class ManageBlockedKeywordsActivity : SimpleActivity(), RefreshRecyclerViewListe
                 }
 
                 try {
-                    val inputStream = contentResolver.openInputStream(uri)
-                    val out = FileOutputStream(tempFile)
-                    inputStream!!.copyTo(out)
-                    importBlockedKeywords(tempFile.absolutePath)
+                    val copied = contentResolver.openInputStream(uri)?.use { inputStream ->
+                        FileOutputStream(tempFile).use { out ->
+                            inputStream.copyTo(out)
+                        }
+                        true
+                    } ?: false
+                    if (copied) {
+                        importBlockedKeywords(tempFile.absolutePath)
+                    } else {
+                        toast(org.fossify.commons.R.string.unknown_error_occurred)
+                    }
                 } catch (e: Exception) {
                     showErrorToast(e)
                 }
@@ -159,20 +167,26 @@ class ManageBlockedKeywordsActivity : SimpleActivity(), RefreshRecyclerViewListe
         }
     }
 
-    private fun exportBlockedKeywordsTo(outputStream: OutputStream?) {
+    private fun exportBlockedKeywordsTo(uri: Uri) {
         ensureBackgroundThread {
             val blockedKeywords = config.blockedKeywords.toArrayList()
             if (blockedKeywords.isEmpty()) {
                 toast(org.fossify.commons.R.string.no_entries_for_exporting)
-            } else {
-                BlockedKeywordsExporter.exportBlockedKeywords(blockedKeywords, outputStream) {
-                    toast(
-                        when (it) {
-                            ExportResult.EXPORT_OK -> org.fossify.commons.R.string.exporting_successful
-                            else -> org.fossify.commons.R.string.exporting_failed
-                        }
-                    )
-                }
+                return@ensureBackgroundThread
+            }
+            try {
+                contentResolver.openOutputStream(uri)?.use { outputStream ->
+                    BlockedKeywordsExporter.exportBlockedKeywords(blockedKeywords, outputStream) {
+                        toast(
+                            when (it) {
+                                ExportResult.EXPORT_OK -> org.fossify.commons.R.string.exporting_successful
+                                else -> org.fossify.commons.R.string.exporting_failed
+                            }
+                        )
+                    }
+                } ?: toast(org.fossify.commons.R.string.exporting_failed)
+            } catch (e: Exception) {
+                showErrorToast(e)
             }
         }
     }

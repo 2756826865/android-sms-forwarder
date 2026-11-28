@@ -5,7 +5,9 @@ import android.content.Context
 import android.content.Intent
 import org.fossify.commons.extensions.notificationManager
 import org.fossify.commons.helpers.ensureBackgroundThread
+import org.fossify.messages.extensions.conversationsDB
 import org.fossify.messages.extensions.deleteMessage
+import org.fossify.messages.extensions.messagesDB
 import org.fossify.messages.extensions.updateLastConversationMessage
 import org.fossify.messages.helpers.IS_MMS
 import org.fossify.messages.helpers.MESSAGE_ID
@@ -24,8 +26,22 @@ class DeleteSmsReceiver : BroadcastReceiver() {
         appContext.notificationManager.cancel(threadId.hashCode())
         ensureBackgroundThread {
             try {
-                appContext.deleteMessage(messageId, isMms)
-                appContext.updateLastConversationMessage(threadId)
+                if (messageId > 0L) {
+                    if (!isMms && messageId >= org.fossify.messages.services.IncomingSmsService.SYNTHETIC_MESSAGE_BASE) {
+                        appContext.messagesDB.delete(messageId)
+                    } else {
+                        appContext.deleteMessage(messageId, isMms)
+                    }
+                }
+                if (threadId > 0L) {
+                    if (threadId >= org.fossify.messages.services.IncomingSmsService.SYNTHETIC_MESSAGE_BASE) {
+                        if (!appContext.messagesDB.hasThreadMessages(threadId)) {
+                            appContext.conversationsDB.deleteThreadId(threadId)
+                        }
+                    } else {
+                        appContext.updateLastConversationMessage(threadId)
+                    }
+                }
                 refreshMessages()
                 refreshConversations()
             } finally {

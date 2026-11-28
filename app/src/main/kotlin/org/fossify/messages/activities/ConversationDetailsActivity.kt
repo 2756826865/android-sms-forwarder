@@ -54,9 +54,10 @@ class ConversationDetailsActivity : SimpleActivity() {
 
         threadId = intent.getLongExtra(THREAD_ID, 0L)
         ensureBackgroundThread {
-            conversation = conversationsDB.getConversationWithThreadId(threadId)
-            participants = if (conversation != null && conversation!!.isScheduled) {
-                val message = messagesDB.getThreadMessages(conversation!!.threadId).firstOrNull()
+            val loadedConv = conversationsDB.getConversationWithThreadId(threadId)
+            conversation = loadedConv
+            participants = if (loadedConv != null && loadedConv.isScheduled) {
+                val message = messagesDB.getThreadMessages(loadedConv.threadId).firstOrNull()
                 message?.participants ?: arrayListOf()
             } else {
                 getThreadParticipants(threadId, null)
@@ -151,13 +152,14 @@ class ConversationDetailsActivity : SimpleActivity() {
 
             text = conversation?.title
             setOnClickListener {
+                val conv = conversation ?: return@setOnClickListener
                 RenameConversationDialog(
                     this@ConversationDetailsActivity,
-                    conversation!!
+                    conv
                 ) { title ->
                     text = title
                     ensureBackgroundThread {
-                        conversation = renameConversation(conversation!!, newTitle = title)
+                        conversation = renameConversation(conv, newTitle = title)
                     }
                 }
             }

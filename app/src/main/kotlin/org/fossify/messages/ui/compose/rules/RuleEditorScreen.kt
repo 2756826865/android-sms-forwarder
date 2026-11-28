@@ -139,8 +139,7 @@ fun RuleEditorScreen(
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = pageBg,
                     titleContentColor = primaryText
-                ),
-                modifier = Modifier.statusBarsPadding()
+                )
             )
         }
     ) { innerPadding ->

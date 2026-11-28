@@ -3,15 +3,17 @@ package org.fossify.messages.autoreply
 import android.content.Context
 import android.util.Log
 import org.fossify.messages.extensions.config
+import org.fossify.messages.forwarding.SmsDirectSendGuard
 import org.fossify.messages.messaging.MessagingUtils
 import org.fossify.messages.messaging.SimResolutionRequest
 import org.fossify.messages.messaging.SubscriptionResolver
 import org.fossify.messages.models.SmsSendTriggerType
+import org.fossify.messages.remote.NumberMatcher
 import java.util.concurrent.TimeUnit
 
 object AutoReplyProcessor {
     private const val TAG = "AutoReplyProcessor"
-    
+
     sealed class Result {
         data class Executed(val ruleName: String, val replyContent: String, val toSender: String, val simSlot: Int, val delaySeconds: Int = 0, val ruleId: String = "") : Result()
         data class Skipped(val reason: String) : Result()
@@ -23,6 +25,7 @@ object AutoReplyProcessor {
             val prepared = prepareIncoming(context, senderNumber, messageBody, incomingSubId)
             if (prepared is Result.Executed) {
                 val rule = AutoReplyConfig(context).rules.first { it.id == prepared.ruleId }
+                val effectiveDelaySec = prepared.delaySeconds.coerceIn(0, 300)
                 // Persist only a compact rule digest. WorkManager input has a 10 KiB limit.
                 // No budget or deduplication claim is consumed before durable enqueue succeeds.
                 val data = androidx.work.workDataOf(
@@ -32,7 +35,7 @@ object AutoReplyProcessor {
                 )
                 val request = androidx.work.OneTimeWorkRequestBuilder<AutoReplyWorker>()
                     .setInputData(data)
-                    .setInitialDelay(prepared.delaySeconds.coerceIn(0, 30).toLong(), TimeUnit.SECONDS)
+                    .setInitialDelay(effectiveDelaySec.toLong(), TimeUnit.SECONDS)
                     .build()
                 val config = AutoReplyConfig(context)
                 config.lastDecision = "规则 [${prepared.ruleName}] 自动回复排队中，尚未提交发送"
@@ -46,7 +49,7 @@ object AutoReplyProcessor {
                         targetNumber = prepared.toSender,
                         replyPreview = prepared.replyContent,
                         status = "排队中",
-                        detail = if (prepared.delaySeconds > 0) "延迟 ${prepared.delaySeconds} 秒执行" else "立即执行",
+                        detail = if (effectiveDelaySec > 0) "延迟 ${effectiveDelaySec} 秒执行" else "立即执行",
                     )
                 } catch (e: Exception) {
                     config.lastDecision = "自动回复排队失败，未提交发送"
@@ -69,14 +72,9 @@ object AutoReplyProcessor {
         .digest(rule.toString().toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
 
     private fun normalizeSenderKey(phone: String): String {
-        val compact = phone.trim().filterNot { it.isWhitespace() || it in "-()" }
-        val local = when {
-            compact.startsWith("+86") -> compact.removePrefix("+86")
-            compact.startsWith("0086") -> compact.removePrefix("0086")
-            compact.length == 13 && compact.startsWith("86") -> compact.removePrefix("86")
-            else -> compact
-        }
-        return if (local.length == 11 && local.startsWith("1") && local.all { it in '0'..'9' }) local else compact
+        val normalized = NumberMatcher.normalize(phone)
+        if (normalized.isNotEmpty()) return normalized
+        return phone.trim().filterNot { it.isWhitespace() || it in "-()" }
     }
 
     /** One atomic reservation immediately before submission; unknown outcomes retain the claim. */
@@ -92,7 +90,8 @@ object AutoReplyProcessor {
             val cooldownKey = "cooldown_" + android.net.Uri.encode(normalizeSenderKey(sender))
             val last = limits.getLong(cooldownKey, 0L)
             if (count >= config.dailyLimit ||
-                (rule.rateLimitMinutes > 0 && now - last < TimeUnit.MINUTES.toMillis(rule.rateLimitMinutes.toLong()))) {
+                (rule.rateLimitMinutes > 0 && now - last < TimeUnit.MINUTES.toMillis(rule.rateLimitMinutes.toLong()))
+            ) {
                 config.lastDecision = "自动回复取消：已达到每日上限或号码冷却期"
                 return@synchronized false
             }
@@ -125,9 +124,7 @@ object AutoReplyProcessor {
             buildSet {
                 add(multiCfg.simOneNumber)
                 add(multiCfg.simTwoNumber)
-                org.fossify.messages.messaging.SubscriptionResolver
-                    .getActiveSubscriptionSnapshots(context)
-                    .forEach { add(it.number) }
+                SubscriptionResolver.getActiveSubscriptionSnapshots(context).forEach { add(it.number) }
             }
         }.getOrDefault(emptySet())
         if (org.fossify.messages.forwarding.SmsDirectBillingPolicy.isSelfNumber(senderNumber, ownNumbers)) {
@@ -197,7 +194,7 @@ object AutoReplyProcessor {
                 replyContent = replyText,
                 toSender = senderNumber,
                 simSlot = targetSubId,
-                delaySeconds = rule.delaySeconds,
+                delaySeconds = rule.delaySeconds.coerceIn(0, 300),
                 ruleId = rule.id
             )
         }
@@ -206,11 +203,30 @@ object AutoReplyProcessor {
     }
 
     private fun matchesRule(rule: AutoReplyRule, sender: String, body: String): Boolean {
-        // Sender filter
+        // Sender filter using strict NumberMatcher equivalence (with wildcard '*' support)
         if (rule.senderFilter.isNotBlank()) {
-            val filters = rule.senderFilter.split(",", "，", " ").map { it.trim() }.filter { it.isNotEmpty() }
+            val filters = rule.senderFilter.split('\n', '\r', ',', ';', '，', '；', ' ')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            val normalizedSender = NumberMatcher.normalize(sender)
             val matched = filters.any { filter ->
-                sender.contains(filter, ignoreCase = true) || filter == "*"
+                when {
+                    filter == "*" -> true
+                    filter.endsWith("*") && filter.length > 1 -> {
+                        val prefixNorm = NumberMatcher.normalize(filter.removeSuffix("*"))
+                        if (prefixNorm.isNotEmpty()) {
+                            normalizedSender.isNotEmpty() && normalizedSender.startsWith(prefixNorm)
+                        } else {
+                            sender.startsWith(filter.removeSuffix("*"), ignoreCase = true)
+                        }
+                    }
+                    NumberMatcher.normalize(filter).isNotEmpty() -> {
+                        NumberMatcher.equivalent(filter, sender)
+                    }
+                    else -> {
+                        sender.equals(filter, ignoreCase = true)
+                    }
+                }
             }
             if (!matched) return false
         }
@@ -249,13 +265,18 @@ object AutoReplyProcessor {
             AutoReplyRule.SIM_2 -> SubscriptionResolver.MODE_SIM2
             else -> SubscriptionResolver.MODE_DEFAULT
         }
+        val allowFallback = when (simScope) {
+            AutoReplyRule.SIM_1, AutoReplyRule.SIM_2 -> false
+            AutoReplyRule.SIM_SAME -> incomingSubId < 0
+            else -> true
+        }
         val result = SubscriptionResolver.resolve(
             context,
             SimResolutionRequest(
                 targetAddress = null,
-                receivedSubId = incomingSubId,
+                receivedSubId = incomingSubId.takeIf { it >= 0 },
                 configuredMode = configuredMode,
-                allowFallback = false
+                allowFallback = allowFallback
             )
         )
         check(result.isSuccessful) { "自动回复指定发送卡不可用，已停止发送：${result.errorReason}" }
@@ -265,6 +286,7 @@ object AutoReplyProcessor {
     internal fun sendSms(context: Context, destination: String, text: String, subId: Int) {
         check(AutoReplyConfig(context).enabled) { "自动回复已关闭，取消发送" }
         try {
+            SmsDirectSendGuard.recordOutboundContent(text, "auto-reply")
             // 统一走应用发送链：先写系统短信 Provider 和本地 DB，再创建发送观测记录，
             // 最后由 SmsSender 提交。避免自动回复发送成功却不显示在会话和运行大盘。
             MessagingUtils(context).sendSmsMessage(

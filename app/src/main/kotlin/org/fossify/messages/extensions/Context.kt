@@ -196,7 +196,6 @@ fun Context.getMessages(
         dateBefore = dateFrom,
         includeScheduled = includeScheduledMessages
     ).filter { it.participants.isNotEmpty() }
-        .filterNot { it.isScheduled && it.millis() < System.currentTimeMillis() }
         .sortedWith(compareBy<Message> { it.date }.thenBy { it.id })
         .takeLast(limit))
 
@@ -289,8 +288,8 @@ fun Context.getMMS(
         val participants = getThreadParticipants(threadId, contactsMap).ifEmpty {
             // Do not overwrite a stored MMS's known participants with an empty
             // result when the provider temporarily cannot resolve its keys.
-            messagesDB.getMessageWithId(mmsId)
-                ?.takeIf { it.isMMS && !it.isScheduled && it.threadId == threadId }
+            messagesDB.getMessageWithKey(mmsId, true)
+                ?.takeIf { !it.isScheduled && it.threadId == threadId }
                 ?.participants ?: arrayListOf()
         }
 
@@ -740,7 +739,7 @@ fun Context.getThreadSnippet(threadId: Long): String {
     val selection = "${Sms.THREAD_ID} = ? AND ${Sms.DATE} > ?"
     val selectionArgs = arrayOf(
         threadId.toString(),
-        latestMms?.date?.toString() ?: "0"
+        ((latestMms?.date?.toLong() ?: 0L) * 1000L).toString()
     )
     try {
         contentResolver.query(uri, projection, selection, selectionArgs, sortOrder)?.use { cursor ->
@@ -1101,9 +1100,9 @@ fun Context.moveConversationToRecycleBin(threadId: Long) {
     messagesDB.getNonRecycledThreadMessages(threadId).forEach { message ->
         if (message.isScheduled) {
             cancelScheduleSendPendingIntent(message.id)
-            deleteScheduledMessage(message.id)
+            deleteScheduledMessage(message.id, message.isMMS)
         } else {
-            moveMessageToRecycleBin(message.id)
+            moveMessageToRecycleBin(message.id, message.isMMS)
         }
     }
 }
@@ -1150,17 +1149,19 @@ fun Context.restoreAllMessagesFromRecycleBinForConversation(threadId: Long) {
     messagesDB.deleteThreadMessagesFromRecycleBin(threadId)
 }
 
-fun Context.moveMessageToRecycleBin(id: Long) {
+@JvmOverloads
+fun Context.moveMessageToRecycleBin(id: Long, isMMS: Boolean = false) {
     try {
-        messagesDB.insertRecycleBinEntry(RecycleBinMessage(id, System.currentTimeMillis()))
+        messagesDB.insertRecycleBinEntry(RecycleBinMessage(id, System.currentTimeMillis(), isMMS))
     } catch (e: Exception) {
         showErrorToast(e)
     }
 }
 
-fun Context.restoreMessageFromRecycleBin(id: Long) {
+@JvmOverloads
+fun Context.restoreMessageFromRecycleBin(id: Long, isMMS: Boolean = false) {
     try {
-        messagesDB.deleteFromRecycleBin(id)
+        messagesDB.deleteFromRecycleBinByKey(id, isMMS)
     } catch (e: Exception) {
         showErrorToast(e)
     }
@@ -1172,15 +1173,20 @@ fun Context.deleteMessage(id: Long, isMMS: Boolean) {
     val selectionArgs = arrayOf(id.toString())
     try {
         contentResolver.delete(uri, selection, selectionArgs)
-        messagesDB.delete(id)
+        messagesDB.deleteByKey(id, isMMS)
     } catch (e: Exception) {
         showErrorToast(e)
     }
 }
 
-fun Context.deleteScheduledMessage(messageId: Long) {
+@JvmOverloads
+fun Context.deleteScheduledMessage(messageId: Long, isMMS: Boolean? = null) {
     try {
-        messagesDB.delete(messageId)
+        if (isMMS != null) {
+            messagesDB.deleteByKey(messageId, isMMS)
+        } else {
+            messagesDB.delete(messageId)
+        }
     } catch (e: Exception) {
         showErrorToast(e)
     }
@@ -1195,7 +1201,7 @@ fun Context.markMessageRead(id: Long, isMMS: Boolean) {
     val selection = "${Sms._ID} = ?"
     val selectionArgs = arrayOf(id.toString())
     contentResolver.update(uri, contentValues, selection, selectionArgs)
-    messagesDB.markRead(id)
+    messagesDB.markReadByKey(id, isMMS)
 }
 
 fun Context.markThreadMessagesRead(threadId: Long) {
@@ -1601,13 +1607,16 @@ private fun Context.loadRequiredRecoverySms(
     if (requiredIds.isEmpty()) return
     val missingIds = requiredIds - messages.filterNot { it.isMMS }.map { it.id }.toSet()
     if (missingIds.isNotEmpty()) {
-        val selection = "${Sms.THREAD_ID}=? AND ${Sms._ID} IN (${missingIds.joinToString { "?" }})"
-        val args = (listOf(threadId.toString()) + missingIds.map { it.toString() }).toTypedArray()
-        val cursor = contentResolver.query(Sms.CONTENT_URI, null, selection, args, null)
-            ?: error("sms_provider_cursor_unavailable")
-        cursor.use { while (it.moveToNext()) parseSmsFromCursor(it, messages) }
+        missingIds.chunked(400).forEach { chunk ->
+            val selection = "${Sms.THREAD_ID}=? AND ${Sms._ID} IN (${chunk.joinToString { "?" }})"
+            val args = (listOf(threadId.toString()) + chunk.map { it.toString() }).toTypedArray()
+            val cursor = contentResolver.query(Sms.CONTENT_URI, null, selection, args, null)
+                ?: error("sms_provider_cursor_unavailable")
+            cursor.use { while (it.moveToNext()) parseSmsFromCursor(it, messages) }
+        }
     }
-    check(messages.filterNot { it.isMMS }.map { it.id }.containsAll(requiredIds)) {
+    val loadedSmsIds = messages.asSequence().filterNot { it.isMMS }.map { it.id }.toHashSet()
+    check(loadedSmsIds.containsAll(requiredIds)) {
         "recovery_messages_not_loaded"
     }
 }
@@ -1676,13 +1685,15 @@ fun Context.clearExpiredScheduledMessages(threadId: Long, messagesToDelete: List
     val cutoff = System.currentTimeMillis() - 1.minutes.inWholeMilliseconds
 
     try {
+        // Never silently delete overdue scheduled messages delayed by Doze or device power-off;
+        // re-schedule/trigger them immediately so ScheduledMessageReceiver dispatches them.
         messages.filter { it.isScheduled && it.millis() < cutoff }.forEach { msg ->
-            messagesDB.delete(msg.id)
+            runCatching { scheduleMessage(msg) }
         }
-        if (messages.filterNot { it.isScheduled && it.millis() < cutoff }.isEmpty()) {
-            // delete empty temporary thread
+        if (messages.none { it.isScheduled }) {
+            // delete empty temporary thread once no scheduled messages remain
             val conversation = conversationsDB.getConversationWithThreadId(threadId)
-            if (conversation != null && conversation.isScheduled) {
+            if (conversation != null && conversation.isScheduled && messagesDB.getNonRecycledThreadMessages(threadId).isEmpty()) {
                 conversationsDB.deleteThreadId(threadId)
             }
         }

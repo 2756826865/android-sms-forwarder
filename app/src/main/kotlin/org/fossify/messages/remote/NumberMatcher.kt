@@ -28,9 +28,12 @@ object NumberMatcher {
      */
     fun normalize(raw: String): String {
         // ',' / ';' 之后的内容视为分机号或附加参数，直接丢弃。
-        val digits = raw
-            .takeWhile { it != ',' && it != ';' }
-            .filter { it in '0'..'9' }
+        val head = raw.takeWhile { it != ',' && it != ';' }
+        // 包含 '@' 或 ASCII 字母的条目（如 13800138000@gmail.com、Telegram 用户名等）绝不能剥离字母后伪装成手机号。
+        if (head.any { it == '@' || it == '＠' || it in 'a'..'z' || it in 'A'..'Z' }) {
+            return ""
+        }
+        val digits = head.filter { it in '0'..'9' }
 
         if (digits.startsWith("0086")) {
             val rest = digits.drop(4)

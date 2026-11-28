@@ -6,7 +6,7 @@ package org.fossify.messages.forwarding
  */
 object PrivacyDataMasker {
 
-    private val PHONE_REGEX = Regex("""(?<!\d)(1[3-9]\d)(\d{4})(\d{4})(?!\d)""")
+    private val PHONE_REGEX = Regex("""(?<!\d)((?:\+?86[-\s]?)?1[3-9]\d)(\d{4})(\d{4})(?!\d)""")
     private val ID_CARD_REGEX = Regex("""(?<!\d)([1-9]\d{5})(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(\d{3}[\dXx])(?!\d)""")
     private val BANK_CARD_REGEX = Regex("""(?<!\d)([3-6]\d{3})\d{8,11}(\d{4})(?!\d)""")
 

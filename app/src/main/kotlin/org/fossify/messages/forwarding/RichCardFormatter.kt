@@ -15,8 +15,28 @@ import java.nio.charset.StandardCharsets
  */
 internal object RichCardFormatter {
 
+    private val LEADING_SIM_LABEL_REGEX = Regex(
+        """^(?:\s*(?:【\s*SIM\s*[12][^】]*】|\[\s*SIM\s*[12][^\]]*\]|📶?\s*卡槽[:：][^\r\n]+)\s*[\r\n]*)+""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val SIM_SLOT_SIGNATURE_REGEX = Regex("""^SIM\s*[12]\b.*""", RegexOption.IGNORE_CASE)
+
     private fun cleanSingleLineTitle(title: String): String =
         title.replace('\r', ' ').replace('\n', ' ').trim().ifBlank { "新消息通知" }
+
+    private fun extractCleanBrandSignature(rawSmsBody: String, renderedContent: String): String? {
+        val candidateText = if (rawSmsBody.isNotBlank()) rawSmsBody else stripLeadingSimLabels(renderedContent)
+        val extracted = YellowPageHelper.extractSignature(candidateText)
+            ?.replace('\r', ' ')
+            ?.replace('\n', ' ')
+            ?.trim()
+            ?.takeIf { it.isNotBlank() && !SIM_SLOT_SIGNATURE_REGEX.matches(it) }
+        return extracted
+    }
+
+    private fun stripLeadingSimLabels(text: String): String =
+        text.replaceFirst(LEADING_SIM_LABEL_REGEX, "").trimStart()
 
     private fun truncateUtf8Bytes(input: String, maxBytes: Int): String {
         val bytes = input.toByteArray(StandardCharsets.UTF_8)
@@ -41,10 +61,9 @@ internal object RichCardFormatter {
                 .put("text", JSONObject().put("content", content))
         }
         val safeTitle = cleanSingleLineTitle(title)
-        val sourceForExtract = if (rawSmsBody.isNotBlank()) rawSmsBody else content
+        val sourceForExtract = if (rawSmsBody.isNotBlank()) rawSmsBody else stripLeadingSimLabels(content)
         val code = if (maskCode) null else VerificationCodeExtractor.extractCode(sourceForExtract)
-        val signature = YellowPageHelper.extractSignature(sourceForExtract)
-            ?.replace('\r', ' ')?.replace('\n', ' ')?.trim()
+        val signature = extractCleanBrandSignature(rawSmsBody, content)
         val mdText = buildString {
             append("### ")
             if (!signature.isNullOrBlank()) append("【").append(signature).append("】")
@@ -53,8 +72,15 @@ internal object RichCardFormatter {
                 appendLine("> 🔑 **验证码：`$code`**")
                 appendLine()
             }
-            content.lines().forEach { line ->
-                appendLine(line)
+            val lines = content.lines()
+            lines.forEachIndexed { index, line ->
+                if (index < lines.lastIndex) {
+                    append(line)
+                    if (line.isNotBlank()) append("  ")
+                    append('\n')
+                } else {
+                    append(line)
+                }
             }
         }.trim()
         return JSONObject()
@@ -80,10 +106,9 @@ internal object RichCardFormatter {
                 .put("text", JSONObject().put("content", truncateUtf8Bytes(content, 2000)))
         }
         val safeTitle = cleanSingleLineTitle(title)
-        val sourceForExtract = if (rawSmsBody.isNotBlank()) rawSmsBody else content
+        val sourceForExtract = if (rawSmsBody.isNotBlank()) rawSmsBody else stripLeadingSimLabels(content)
         val code = if (maskCode) null else VerificationCodeExtractor.extractCode(sourceForExtract)
-        val signature = YellowPageHelper.extractSignature(sourceForExtract)
-            ?.replace('\r', ' ')?.replace('\n', ' ')?.trim()
+        val signature = extractCleanBrandSignature(rawSmsBody, content)
         val md = buildString {
             append("**")
             if (!signature.isNullOrBlank()) append("【").append(signature).append("】")
@@ -114,10 +139,9 @@ internal object RichCardFormatter {
                 .put("content", JSONObject().put("text", content))
         }
         val safeTitle = cleanSingleLineTitle(title)
-        val sourceForExtract = if (rawSmsBody.isNotBlank()) rawSmsBody else content
+        val sourceForExtract = if (rawSmsBody.isNotBlank()) rawSmsBody else stripLeadingSimLabels(content)
         val code = if (maskCode) null else VerificationCodeExtractor.extractCode(sourceForExtract)
-        val signature = YellowPageHelper.extractSignature(sourceForExtract)
-            ?.replace('\r', ' ')?.replace('\n', ' ')?.trim()
+        val signature = extractCleanBrandSignature(rawSmsBody, content)
         val headerTitle = buildString {
             if (!signature.isNullOrBlank()) append("【").append(signature).append("】")
             append(safeTitle)

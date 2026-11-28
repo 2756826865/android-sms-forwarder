@@ -391,16 +391,23 @@ class RemoteSourceRepository internal constructor(
                 val smsCfg = smsCommandConfig ?: RemoteSmsCommandConfig(ctx)
                 smsCfg.enabled = source.enabled
                 smsCfg.customPrefix = source.customCommandPrefix
-                smsCfg.authorizedNumbers = if (source.whitelistEnabled) source.authorizedUsers.joinToString("\n") else ""
+                if (source.whitelistEnabled || source.authorizedUsers.isNotEmpty()) {
+                    smsCfg.authorizedNumbers = source.authorizedUsers.joinToString("\n")
+                }
             }
             "legacy_remote_telegram" -> {
                 multi.telegramRemoteControlEnabled = source.enabled
                 multi.telegramRemoteSendSimMode = source.defaultSimMode
+                val preservedUsers = if (source.whitelistEnabled || source.authorizedUsers.isNotEmpty()) {
+                    source.authorizedUsers.joinToString("\n")
+                } else {
+                    multi.telegramRemoteAuthorizedUsers()
+                }
                 multi.saveTelegramRemoteControl(
                     botToken = source.optString("botToken"),
                     chatId = source.optString("chatId"),
                     customHost = source.optString("customHost"),
-                    authorizedUsers = if (source.whitelistEnabled) source.authorizedUsers.joinToString("\n") else "",
+                    authorizedUsers = preservedUsers,
                     customPrefix = source.customCommandPrefix,
                 )
             }
@@ -430,12 +437,17 @@ class RemoteSourceRepository internal constructor(
                 } else {
                     source.optInt("security", MultiForwardConfig.EMAIL_SECURITY_SSL)
                 }
+                val preservedSenders = if (source.whitelistEnabled || source.authorizedUsers.isNotEmpty()) {
+                    source.authorizedUsers.joinToString("\n")
+                } else {
+                    multi.emailRemoteAuthorizedSenders()
+                }
                 multi.saveEmailRemoteControl(
                     host = source.optString("host"),
                     port = source.optInt("port", 993),
                     user = source.optString("user"),
                     pass = source.optString("pass"),
-                    authorizedSenders = if (source.whitelistEnabled) source.authorizedUsers.joinToString("\n") else "",
+                    authorizedSenders = preservedSenders,
                     security = security,
                     customPrefix = source.customCommandPrefix,
                 )
@@ -893,9 +905,17 @@ class RemoteSourceRepository internal constructor(
             "legacy_remote_email",
             "legacy_remote_websocket"
         )
-        val updated = _sourcesFlow.value
-            .filterNot { it.id in legacyIds && it.id !in incoming }
-            .toMutableList()
+        // 绝不因经典页某个开关停用或未填字段就删除已存在的 legacy_remote_* 实例；仅将其更新为停用并保留白名单与高级配置！
+        val updated = _sourcesFlow.value.map { existing ->
+            if (existing.id in legacyIds && existing.id !in incoming) {
+                existing.copy(
+                    enabled = false,
+                    connectionState = RemoteSourceConnectionState.DISABLED
+                )
+            } else {
+                existing
+            }
+        }.toMutableList()
 
         incoming.values.forEach { incomingInstance ->
             val index = updated.indexOfFirst { it.id == incomingInstance.id }
@@ -910,6 +930,18 @@ class RemoteSourceRepository internal constructor(
                     RemoteSourceType.TELEGRAM,
                     RemoteSourceType.EMAIL
                 )
+                val mergedAuthorizedUsers = when {
+                    !classicOwnsUserList -> existing.authorizedUsers
+                    incomingInstance.authorizedUsers.isNotEmpty() -> incomingInstance.authorizedUsers
+                    !existing.whitelistEnabled -> existing.authorizedUsers
+                    else -> incomingInstance.authorizedUsers
+                }
+                val mergedWhitelistEnabled = when {
+                    !classicOwnsUserList -> existing.whitelistEnabled
+                    !existing.whitelistEnabled && incomingInstance.authorizedUsers == existing.authorizedUsers -> false
+                    !existing.whitelistEnabled && incomingInstance.authorizedUsers.isEmpty() -> false
+                    else -> incomingInstance.whitelistEnabled
+                }
                 updated[index] = incomingInstance.copy(
                     connectionState = when {
                         !incomingInstance.enabled -> RemoteSourceConnectionState.DISABLED
@@ -921,8 +953,8 @@ class RemoteSourceRepository internal constructor(
                     lastMessageAt = existing.lastMessageAt,
                     lastErrorCode = if (runtimeConfigChanged) 0 else existing.lastErrorCode,
                     lastErrorMessage = if (runtimeConfigChanged) "" else existing.lastErrorMessage,
-                    whitelistEnabled = if (classicOwnsUserList) incomingInstance.whitelistEnabled else existing.whitelistEnabled,
-                    authorizedUsers = if (classicOwnsUserList) incomingInstance.authorizedUsers else existing.authorizedUsers,
+                    whitelistEnabled = mergedWhitelistEnabled,
+                    authorizedUsers = mergedAuthorizedUsers,
                     authorizedGroups = existing.authorizedGroups,
                     requireMention = existing.requireMention,
                     quietHoursEnabled = existing.quietHoursEnabled,

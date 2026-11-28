@@ -104,6 +104,8 @@ class PushPlusWorker(
                 }
                 Result.failure()
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (error: Exception) {
             val detail = error.message ?: error.javaClass.simpleName
             operationId?.let { 
@@ -116,7 +118,13 @@ class PushPlusWorker(
                     )
                 )
             }
-            if (runAttemptCount < MAX_RETRY_INDEX) {
+            if (DeliveryFailurePolicy.isUnknown(error)) {
+                config.lastStatus = "发送结果未知（停止自动重试）：$detail"
+                if (historyRecordId.isNotBlank()) {
+                    history.markUnknown(historyRecordId, "发送结果未知，为避免重复推送不自动重试：$detail")
+                }
+                Result.failure()
+            } else if (!isTest && runAttemptCount < MAX_RETRY_INDEX) {
                 config.lastStatus = "发送失败，等待重试：$detail"
                 if (historyRecordId.isNotBlank()) history.markRetry(historyRecordId, detail)
                 Result.retry()
@@ -138,15 +146,28 @@ class PushPlusWorker(
             .toString()
 
         val connection = URL(PUSHPLUS_URL).openConnection() as HttpURLConnection
-        return connection.run {
-            requestMethod = "POST"
-            connectTimeout = 8_000
-            readTimeout = 8_000
-            doOutput = true
-            setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            outputStream.bufferedWriter(StandardCharsets.UTF_8).use { it.write(payload) }
-            val stream = if (responseCode in 200..299) inputStream else errorStream
-            stream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+        return try {
+            connection.instanceFollowRedirects = false
+            connection.requestMethod = "POST"
+            connection.connectTimeout = 8_000
+            connection.readTimeout = 8_000
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            try {
+                connection.connect()
+            } catch (e: java.io.IOException) {
+                throw PreSubmitNetworkFailure(e)
+            }
+            connection.outputStream.bufferedWriter(StandardCharsets.UTF_8).use { it.write(payload) }
+            val code = connection.responseCode
+            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+            val responseText = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
+            check(code in 200..299) {
+                "PushPlus HTTP $code${responseText.take(200).takeIf(String::isNotBlank)?.let { ": $it" }.orEmpty()}"
+            }
+            responseText
+        } finally {
+            connection.disconnect()
         }
     }
 

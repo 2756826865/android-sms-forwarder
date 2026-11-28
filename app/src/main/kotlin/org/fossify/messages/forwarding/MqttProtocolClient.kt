@@ -16,13 +16,16 @@ import java.io.EOFException
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.Collections
+import java.util.LinkedHashMap
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.HttpsURLConnection
-import javax.net.ssl.SSLParameters
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
@@ -30,8 +33,8 @@ import javax.net.ssl.SSLSocketFactory
  * Pure Kotlin RFC-compliant MQTT 3.1.1 protocol engine over `Socket` / `SSLSocket` (zero third-party APK bloat).
  *
  * Supports:
- * - Broker URLs: `tcp://host:1883`, `mqtt://host:1883`, `ssl://host:8883`, `mqtts://host:8883`
- * - Username / Password authentication, Keep-Alive `PINGREQ`/`PINGRESP`, QoS 0 & QoS 1 (`PUBLISH`/`PUBACK`)
+ * - Broker URLs: `tcp://host:1883`, `mqtt://host:1883`, `ssl://host:8883`, `mqtts://host:8883` (including underscore LAN hostnames)
+ * - Username / Password authentication, Keep-Alive `PINGREQ`/`PINGRESP`, QoS 0, QoS 1 (`PUBLISH`/`PUBACK`), and inbound QoS 2 (`PUBREC`/`PUBREL`/`PUBCOMP`)
  * - Outbound SMS/Notification forwarding (`publishOnce`) with [PreSubmitNetworkFailure] classification prior to `PUBLISH` write
  * - Persistent bidirectional subscriber (`MqttRemoteClient`) for HomeAssistant / EMQX / NAS remote SMS & query commands!
  */
@@ -51,10 +54,38 @@ object MqttProtocol {
             "tcp", "mqtt" -> false
             else -> throw IllegalArgumentException("MQTT 协议仅支持 tcp://, mqtt://, ssl://, mqtts://")
         }
-        val host = uri.host?.trim().orEmpty()
-        require(host.isNotBlank()) { "MQTT Broker 主机名不能为空" }
+        var host = uri.host?.trim().orEmpty()
+        var parsedPort = uri.port
+        // java.net.URI returns host == null when LAN hostname contains '_' (e.g. tcp://mqtt_broker:1883)
+        if (host.isBlank()) {
+            val rawAuth = uri.rawAuthority?.trim().orEmpty().substringAfterLast('@')
+            if (rawAuth.startsWith("[")) {
+                val closeIdx = rawAuth.indexOf(']')
+                if (closeIdx > 1) {
+                    host = rawAuth.substring(0, closeIdx + 1)
+                    val portPart = rawAuth.substring(closeIdx + 1).removePrefix(":")
+                    if (portPart.isNotEmpty()) {
+                        parsedPort = portPart.toIntOrNull()
+                            ?: throw IllegalArgumentException("MQTT 端口格式非法：$trimmed")
+                    }
+                }
+            } else if (rawAuth.isNotEmpty()) {
+                val colonIdx = rawAuth.lastIndexOf(':')
+                if (colonIdx > 0) {
+                    host = rawAuth.substring(0, colonIdx).trim()
+                    val portPart = rawAuth.substring(colonIdx + 1).trim()
+                    parsedPort = portPart.toIntOrNull()
+                        ?: throw IllegalArgumentException("MQTT 端口格式非法：$trimmed")
+                } else if (colonIdx < 0) {
+                    host = rawAuth
+                }
+            }
+        }
+        require(host.isNotBlank() && host.none { it.isWhitespace() || it == '/' || it == '?' || it == '#' }) {
+            "MQTT Broker 主机名不能为空"
+        }
         val defaultPort = if (tls) 8883 else 1883
-        val port = if (uri.port > 0) uri.port else defaultPort
+        val port = if (parsedPort > 0) parsedPort else defaultPort
         require(port in 1..65535) { "MQTT 端口超出有效范围：$port" }
         return Endpoint(host = host, port = port, tls = tls)
     }
@@ -171,13 +202,19 @@ object MqttProtocol {
         val dos = DataOutputStream(body)
         dos.writeShort(safePacketId)
         writeUtf8(dos, topicFilter)
-        dos.writeByte(qos.coerceIn(0, 1))
+        dos.writeByte(minOf(qos.coerceAtLeast(0), 1))
         dos.flush()
         return wrapFixedHeader(0x82, body.toByteArray())
     }
 
     internal fun buildPubAckPacket(packetId: Int): ByteArray =
         byteArrayOf(0x40, 0x02, ((packetId ushr 8) and 0xFF).toByte(), (packetId and 0xFF).toByte())
+
+    internal fun buildPubRecPacket(packetId: Int): ByteArray =
+        byteArrayOf(0x50, 0x02, ((packetId ushr 8) and 0xFF).toByte(), (packetId and 0xFF).toByte())
+
+    internal fun buildPubCompPacket(packetId: Int): ByteArray =
+        byteArrayOf(0x70, 0x02, ((packetId ushr 8) and 0xFF).toByte(), (packetId and 0xFF).toByte())
 
     internal val PINGREQ_PACKET = byteArrayOf(0xC0.toByte(), 0x00)
     internal val DISCONNECT_PACKET = byteArrayOf(0xE0.toByte(), 0x00)
@@ -238,7 +275,6 @@ object MqttProtocol {
         val safeQos = qos.coerceIn(0, 1)
         val clientId = "$clientIdPrefix-${UUID.randomUUID().toString().take(8)}"
 
-        var publishWritten = false
         val socket = try {
             openConnectedSocket(endpoint, connectTimeoutMs = 10_000, readTimeoutMs = 12_000)
         } catch (e: IOException) {
@@ -271,7 +307,6 @@ object MqttProtocol {
                 retain = retain,
                 packetId = packetId,
             )
-            publishWritten = true
             output.write(publishPacket)
             output.flush()
 
@@ -292,8 +327,6 @@ object MqttProtocol {
                 output.flush()
             }
         }
-        @Suppress("UNUSED_VALUE")
-        publishWritten = true
     }
 }
 
@@ -308,13 +341,23 @@ class MqttRemoteClient(
     private val replyTopic: String,
     private val username: String,
     private val password: String,
+    private val qos: Int = 1,
 ) {
     private val running = AtomicBoolean(false)
     private val packetSeq = AtomicInteger(10)
     private val backoff = StreamReconnectBackoff()
+    @Volatile private var connectingSocket: Socket? = null
     @Volatile private var activeSocket: Socket? = null
+    @Volatile private var sessionReady: Boolean = false
     @Volatile private var workerThread: Thread? = null
     private val writeLock = Any()
+    private val dedupLock = Any()
+    private val recentQosMessageIds = LinkedHashMap<String, Pair<String, Long>>()
+    private val inFlightQos2PacketIds = Collections.newSetFromMap(
+        object : LinkedHashMap<Int, Boolean>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Boolean>?): Boolean = size > 256
+        }
+    )
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
@@ -326,12 +369,16 @@ class MqttRemoteClient(
 
     fun stop() {
         running.set(false)
+        sessionReady = false
+        runCatching { connectingSocket?.close() }
         runCatching { activeSocket?.close() }
         workerThread?.interrupt()
     }
 
     fun onNetworkChanged() {
         if (!running.get()) return
+        sessionReady = false
+        runCatching { connectingSocket?.close() }
         runCatching { activeSocket?.close() }
     }
 
@@ -340,7 +387,7 @@ class MqttRemoteClient(
     fun sendReply(text: String): Boolean {
         val targetTopic = MqttProtocol.deriveEffectiveReplyTopic(commandTopic, replyTopic)
         val sock = activeSocket
-        if (sock != null && sock.isConnected && !sock.isClosed) {
+        if (sessionReady && sock != null && sock.isConnected && !sock.isClosed) {
             val sentInline = runCatching {
                 val pkt = MqttProtocol.buildPublishPacket(
                     topic = targetTopic,
@@ -350,6 +397,7 @@ class MqttRemoteClient(
                     packetId = MqttProtocol.nextNonZeroPacketId(packetSeq),
                 )
                 synchronized(writeLock) {
+                    if (!sessionReady || sock.isClosed) error("MQTT session not ready")
                     sock.getOutputStream().write(pkt)
                     sock.getOutputStream().flush()
                 }
@@ -376,15 +424,17 @@ class MqttRemoteClient(
         val repo = RemoteSourceRepository.getInstance(context)
         val effectiveReplyTopic = MqttProtocol.deriveEffectiveReplyTopic(commandTopic, replyTopic)
         while (running.get()) {
+            backoff.beginAttempt()
             try {
                 repo.updateConnectionState(sourceInstanceId, RemoteSourceConnectionState.CONNECTING)
                 val endpoint = MqttProtocol.parseBrokerUrl(brokerUrl)
                 val keepAliveSec = 45
+                // Track raw/TLS socket in connectingSocket ONLY; never expose activeSocket before TLS + CONNACK complete!
                 val socket = MqttProtocol.openConnectedSocket(
                     endpoint = endpoint,
                     connectTimeoutMs = 12_000,
                     readTimeoutMs = (keepAliveSec * 1000) + 15_000,
-                    onSocketCreated = { activeSocket = it },
+                    onSocketCreated = { connectingSocket = it },
                 )
                 socket.use { sock ->
                     val input = DataInputStream(sock.getInputStream())
@@ -403,9 +453,17 @@ class MqttRemoteClient(
                         "MQTT 鉴权或连接被拒绝"
                     }
 
+                    // TLS handshake and MQTT CONNACK have both succeeded; safe to publish activeSocket.
+                    activeSocket = sock
+                    sessionReady = true
+                    synchronized(dedupLock) {
+                        inFlightQos2PacketIds.clear()
+                    }
+
                     val subId = MqttProtocol.nextNonZeroPacketId(packetSeq)
+                    val requestedSubQos = minOf(qos.coerceAtLeast(0), 1)
                     synchronized(writeLock) {
-                        output.write(MqttProtocol.buildSubscribePacket(commandTopic.trim(), qos = 1, packetId = subId))
+                        output.write(MqttProtocol.buildSubscribePacket(commandTopic.trim(), qos = requestedSubQos, packetId = subId))
                         output.flush()
                     }
                     // Verify SUBACK (packetType == 9) before declaring connection READY
@@ -425,6 +483,8 @@ class MqttRemoteClient(
                             subAcked = true
                         } else if (pktType == 3) {
                             handleIncomingPublish(hdr, body, sock, effectiveReplyTopic)
+                        } else if (pktType == 6 && body.size >= 2) {
+                            handleIncomingPubRel(body, sock)
                         }
                     }
 
@@ -434,8 +494,14 @@ class MqttRemoteClient(
                     var lastPingAt = System.currentTimeMillis()
                     sock.soTimeout = 20_000
                     while (running.get() && !sock.isClosed) {
-                        try {
-                            val hdr = input.readUnsignedByte()
+                        // Only ignore SocketTimeoutException while waiting for the first header byte (idle socket).
+                        // Any mid-packet timeout after hdr is read MUST throw to reconnect and prevent framing corruption!
+                        val hdr = try {
+                            input.readUnsignedByte()
+                        } catch (_: SocketTimeoutException) {
+                            -1
+                        }
+                        if (hdr >= 0) {
                             val remLen = MqttProtocol.decodeRemainingLength(input)
                             val body = ByteArray(remLen)
                             input.readFully(body)
@@ -443,9 +509,9 @@ class MqttRemoteClient(
                             val packetType = (hdr ushr 4) and 0x0F
                             if (packetType == 3) {
                                 handleIncomingPublish(hdr, body, sock, effectiveReplyTopic)
+                            } else if (packetType == 6 && body.size >= 2) {
+                                handleIncomingPubRel(body, sock)
                             }
-                        } catch (_: java.net.SocketTimeoutException) {
-                            // Periodic keepalive check
                         }
                         val now = System.currentTimeMillis()
                         if (now - lastInboundAt > keepAliveSec * 2_000L) {
@@ -474,7 +540,9 @@ class MqttRemoteClient(
                     )
                 }
             } finally {
+                sessionReady = false
                 activeSocket = null
+                connectingSocket = null
             }
             if (!running.get()) break
             try {
@@ -482,6 +550,54 @@ class MqttRemoteClient(
             } catch (_: InterruptedException) {
                 break
             }
+        }
+    }
+
+    private fun handleIncomingPubRel(body: ByteArray, sock: Socket) {
+        val relPacketId = ((body[0].toInt() and 0xFF) shl 8) or (body[1].toInt() and 0xFF)
+        synchronized(dedupLock) {
+            inFlightQos2PacketIds.remove(relPacketId)
+        }
+        runCatching {
+            synchronized(writeLock) {
+                sock.getOutputStream().write(MqttProtocol.buildPubCompPacket(relPacketId))
+                sock.getOutputStream().flush()
+            }
+        }
+    }
+
+    private fun resolveDeterministicPlainMsgId(
+        inboundTopic: String,
+        payloadStr: String,
+        qos: Int,
+        packetId: Int,
+        isDup: Boolean,
+        nowMs: Long,
+    ): String {
+        val payloadDigest = MessageDigest.getInstance("SHA-256")
+            .digest("$inboundTopic\u0000$payloadStr".toByteArray(StandardCharsets.UTF_8))
+            .take(8)
+            .joinToString("") { "%02x".format(it) }
+        if (qos <= 0) {
+            return if (isDup) {
+                "mqtt-q0-$payloadDigest-${nowMs / 60_000L}"
+            } else {
+                "mqtt-q0-$nowMs-${packetSeq.incrementAndGet() and 0xFFFF}"
+            }
+        }
+        val cacheKey = "$packetId:$payloadDigest"
+        synchronized(dedupLock) {
+            recentQosMessageIds.entries.removeAll { nowMs - it.value.second !in 0L..600_000L }
+            val existing = recentQosMessageIds[cacheKey]
+            if (existing != null) {
+                return existing.first
+            }
+            val msgId = "mqtt-qos-$packetId-$payloadDigest"
+            recentQosMessageIds[cacheKey] = msgId to nowMs
+            while (recentQosMessageIds.size > 256) {
+                recentQosMessageIds.remove(recentQosMessageIds.keys.first())
+            }
+            return msgId
         }
     }
 
@@ -496,18 +612,33 @@ class MqttRemoteClient(
         var offset = 2 + topicLen
         if (offset > body.size) return
         val inboundTopic = String(body, 2, topicLen, StandardCharsets.UTF_8)
-        val qos = (headerByte ushr 1) and 0x03
+        val isDup = (headerByte and 0x08) != 0
+        val qosLevel = (headerByte ushr 1) and 0x03
         val isRetained = (headerByte and 0x01) != 0
         var packetId = 0
-        if (qos > 0) {
+        var alreadyInFlightQos2 = false
+        if (qosLevel > 0) {
             if (offset + 2 > body.size) return
             packetId = ((body[offset].toInt() and 0xFF) shl 8) or (body[offset + 1].toInt() and 0xFF)
             offset += 2
-            runCatching {
-                synchronized(writeLock) {
-                    sock.getOutputStream().write(MqttProtocol.buildPubAckPacket(packetId))
-                    sock.getOutputStream().flush()
+            if (qosLevel == 1) {
+                runCatching {
+                    synchronized(writeLock) {
+                        sock.getOutputStream().write(MqttProtocol.buildPubAckPacket(packetId))
+                        sock.getOutputStream().flush()
+                    }
                 }
+            } else if (qosLevel == 2) {
+                synchronized(dedupLock) {
+                    alreadyInFlightQos2 = !inFlightQos2PacketIds.add(packetId)
+                }
+                runCatching {
+                    synchronized(writeLock) {
+                        sock.getOutputStream().write(MqttProtocol.buildPubRecPacket(packetId))
+                        sock.getOutputStream().flush()
+                    }
+                }
+                if (alreadyInFlightQos2) return
             }
         }
         // CRITICAL: Never execute retained MQTT messages on reconnect (would replay old paid SMS commands!)
@@ -521,15 +652,19 @@ class MqttRemoteClient(
         val payloadStr = String(body, offset, body.size - offset, StandardCharsets.UTF_8).trim()
         if (payloadStr.isBlank()) return
 
+        val nowMs = System.currentTimeMillis()
         var senderId = "mqtt-client"
         var rawCmd = payloadStr
-        var msgId = "mqtt-${System.currentTimeMillis()}-$packetId"
+        var msgId = resolveDeterministicPlainMsgId(inboundTopic, payloadStr, qosLevel, packetId, isDup, nowMs)
         if (payloadStr.startsWith("{")) {
             runCatching {
                 val json = JSONObject(payloadStr)
                 senderId = json.optString("sender", json.optString("user", "mqtt-client"))
                 rawCmd = json.optString("command", json.optString("content", json.optString("text", payloadStr))).trim()
-                msgId = json.optString("id", msgId)
+                val explicitId = json.optString("id").trim()
+                if (explicitId.isNotEmpty()) {
+                    msgId = explicitId
+                }
             }
         }
         // Ignore our own receipt/status reply markers to guarantee zero echo loops
@@ -546,7 +681,7 @@ class MqttRemoteClient(
             sourceMessageKey = msgId,
             senderId = senderId,
             rawContent = rawCmd,
-            receivedAt = System.currentTimeMillis(),
+            receivedAt = nowMs,
         )
         val result = RemoteCommandProcessor.process(context, envelope)
         if (result is org.fossify.messages.remote.RemoteProcessResult.Rejected &&

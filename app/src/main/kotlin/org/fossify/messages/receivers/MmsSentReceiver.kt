@@ -21,7 +21,8 @@ import java.io.File
 class MmsSentReceiver : SendStatusReceiver() {
 
     override fun updateAndroidDatabase(context: Context, intent: Intent, receiverResultCode: Int) {
-        val uri = Uri.parse(intent.getStringExtra(EXTRA_CONTENT_URI))
+        val uriStr = intent.getStringExtra(EXTRA_CONTENT_URI)
+        val uri = if (!uriStr.isNullOrBlank()) Uri.parse(uriStr) else null
         val originalResentMessageId = intent.getLongExtra(EXTRA_ORIGINAL_RESENT_MESSAGE_ID, -1L)
         val messageBox = if (receiverResultCode == Activity.RESULT_OK) {
             Telephony.Mms.MESSAGE_BOX_SENT
@@ -31,14 +32,17 @@ class MmsSentReceiver : SendStatusReceiver() {
             Telephony.Mms.MESSAGE_BOX_FAILED
         }
 
-        val values = ContentValues(1).apply {
-            put(Telephony.Mms.MESSAGE_BOX, messageBox)
-        }
-
-        try {
-            context.contentResolver.update(uri, values, null, null)
-        } catch (e: SQLiteException) {
-            context.showErrorToast(e)
+        if (uri != null) {
+            val values = ContentValues(1).apply {
+                put(Telephony.Mms.MESSAGE_BOX, messageBox)
+            }
+            try {
+                context.contentResolver.update(uri, values, null, null)
+            } catch (e: SQLiteException) {
+                context.showErrorToast(e)
+            } catch (e: IllegalArgumentException) {
+                context.showErrorToast(e)
+            }
         }
 
         // In case of resent message, delete original to prevent duplication
@@ -47,8 +51,8 @@ class MmsSentReceiver : SendStatusReceiver() {
         }
 
         val filePath = intent.getStringExtra(EXTRA_FILE_PATH)
-        if (filePath != null) {
-            File(filePath).delete()
+        if (!filePath.isNullOrBlank()) {
+            runCatching { File(filePath).delete() }
         }
     }
 

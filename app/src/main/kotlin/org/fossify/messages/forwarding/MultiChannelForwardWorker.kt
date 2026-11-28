@@ -34,8 +34,10 @@ import okhttp3.WebSocketListener
 import org.fossify.commons.extensions.notificationManager
 import org.fossify.messages.extensions.conversationsDB
 import org.fossify.messages.extensions.markThreadMessagesRead
+import org.fossify.messages.extensions.messagesDB
 import org.fossify.messages.helpers.ShadowRepository
 import org.fossify.messages.helpers.refreshConversations
+import org.fossify.messages.helpers.refreshMessages
 import org.fossify.messages.helpers.stripInvisibleAndTrim
 import org.fossify.messages.messaging.sendMessageCompat
 import org.fossify.messages.models.ForwardingShadowAttempt
@@ -162,6 +164,7 @@ class MultiChannelForwardWorker(
             originalSim = receivedSimSnapshot(),
             allowSimLabelPrefix = inputData.getBoolean(KEY_ALLOW_SIM_LABEL_PREFIX, false),
             originalSmsDirectSource = inputData.getString(KEY_SMS_DIRECT_SOURCE).orEmpty(),
+            rawBody = inputData.getString(KEY_RAW_SMS_BODY).orEmpty(),
             rawBodyHashOverride = inputData.getString(KEY_RAW_BODY_HASH).orEmpty(),
         )
     }
@@ -286,9 +289,14 @@ class MultiChannelForwardWorker(
         val targetInstanceId = inputData.getString(KEY_INSTANCE_ID).orEmpty()
         val ruleId = inputData.getString(KEY_RULE_ID).orEmpty()
         val actionId = inputData.getString(KEY_ACTION_ID).orEmpty()
+        val bodyAlreadyRendered = inputData.getBoolean(KEY_BODY_ALREADY_RENDERED, false)
+        val persistedRawSmsBody = inputData.getString(KEY_RAW_SMS_BODY).orEmpty()
+        val unmaskedRawSmsBody = persistedRawSmsBody.ifBlank {
+            if (!bodyAlreadyRendered) body else ""
+        }
         val isNetworkFailover = inputData.getBoolean(KEY_IS_NETWORK_FAILOVER, false)
         val maskOtp = config.enablePrivacyMask && config.maskVerificationCode
-        val rawSmsForExtract = if (maskOtp || inputData.getBoolean(KEY_BODY_ALREADY_RENDERED, false)) "" else body
+        val rawSmsForExtract = if (maskOtp) "" else unmaskedRawSmsBody
 
         var outcomeUnknown = false
         val successes = mutableListOf<String>()
@@ -474,7 +482,7 @@ class MultiChannelForwardWorker(
                             key,
                             title,
                             content,
-                            true,
+                            instance.optBoolean("allowHttp", url.trim().startsWith("http://", ignoreCase = true)),
                             level = instance.optString("level", "active"),
                             group = instance.optString("group", ""),
                             autoCopyCode = instance.optBoolean("autoCopyCode", true) && !maskOtp,
@@ -519,7 +527,13 @@ class MultiChannelForwardWorker(
                         val url = instance.optString("serverUrl")
                         val token = instance.optString("token")
                         check(url.isNotBlank() && token.isNotBlank()) { "Gotify URL 或 Token 未配置" }
-                        sendGotify(url, token, title, content, true)
+                        sendGotify(
+                            url,
+                            token,
+                            title,
+                            content,
+                            instance.optBoolean("allowHttp", url.trim().startsWith("http://", ignoreCase = true)),
+                        )
                     }
                     ForwardingChannels.WXPUSHER -> WxPusherSender.send(
                         instance.optString("appToken"), instance.optString("targetId"), title, content
@@ -839,7 +853,7 @@ class MultiChannelForwardWorker(
                             key,
                             title,
                             content,
-                            true,
+                            instance.optBoolean("allowHttp", url.trim().startsWith("http://", ignoreCase = true)),
                             level = instance.optString("level", "active"),
                             group = instance.optString("group", ""),
                             autoCopyCode = instance.optBoolean("autoCopyCode", true) && !maskOtp,
@@ -885,7 +899,13 @@ class MultiChannelForwardWorker(
                         val url = instance.optString("serverUrl")
                         val token = instance.optString("token")
                         check(url.isNotBlank() && token.isNotBlank()) { "Gotify URL 或 Token 未配置" }
-                        sendGotify(url, token, title, content, true)
+                        sendGotify(
+                            url,
+                            token,
+                            title,
+                            content,
+                            instance.optBoolean("allowHttp", url.trim().startsWith("http://", ignoreCase = true)),
+                        )
                     }
                     ForwardingChannels.WXPUSHER -> WxPusherSender.send(
                         instance.optString("appToken"), instance.optString("targetId"), title, content
@@ -1039,7 +1059,8 @@ class MultiChannelForwardWorker(
                     sender.isNotBlank() &&
                     (threadId > 0L || sender.any { it.isDigit() })
                 ) {
-                    markSmsAsRead(applicationContext, threadId, sender)
+                    val providerMsgId = parseProviderSmsId(previousRecord?.workId.orEmpty())
+                    markSmsAsRead(applicationContext, threadId, sender, providerMsgId, receivedAt)
                 }
                 Log.d(TAG, "result: success")
                 Result.success()
@@ -1070,17 +1091,21 @@ class MultiChannelForwardWorker(
                 }.getOrDefault(false)
                 if (successes.isEmpty() && !smsDirectAttempted && !isTest && !outcomeUnknown && !hasRemainingGroupFallback) {
                     runCatching {
+                        val failoverRawBody = unmaskedRawSmsBody.ifBlank { body }
+                        val failoverAlreadyRendered = unmaskedRawSmsBody.isBlank() && bodyAlreadyRendered
                         NetworkFailoverSmsDirect.triggerIfEligible(
                             context = applicationContext,
                             workId = previousRecord?.workId.orEmpty(),
                             currentHistoryRecordId = historyRecordId,
                             sender = sender,
-                            rawSmsBody = body,
+                            rawSmsBody = failoverRawBody,
                             receivedAt = receivedAt,
                             subscriptionId = subscriptionId,
                             threadId = threadId,
                             originalSim = receivedSimSnapshot(),
                             isTest = isTest,
+                            ruleId = ruleId,
+                            smsBodyAlreadyRendered = failoverAlreadyRendered,
                         )
                     }.onFailure { Log.w(TAG, "network failover sms check failed: ${it.javaClass.simpleName}") }
                 }
@@ -1452,7 +1477,8 @@ class MultiChannelForwardWorker(
     }
 
     private fun sendFeishuApp(appId: String, appSecret: String, receiveId: String, title: String, content: String) {
-        require(appId.isNotBlank() && appSecret.isNotBlank() && receiveId.isNotBlank()) { "飞书自建应用配置不完整" }
+        val trimmedReceiveId = receiveId.trim()
+        require(appId.isNotBlank() && appSecret.isNotBlank() && trimmedReceiveId.isNotBlank()) { "飞书自建应用配置不完整" }
         val authUrl = "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal"
         val authRes = try {
             postJson(authUrl, JSONObject().put("app_id", appId).put("app_secret", appSecret))
@@ -1462,10 +1488,11 @@ class MultiChannelForwardWorker(
         val token = authRes.optString("tenant_access_token")
         check(token.isNotBlank()) { authRes.optString("msg", "获取飞书 tenant_access_token 失败") }
 
-        val msgUrl = "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=open_id"
+        val receiveIdType = inferFeishuReceiveIdType(trimmedReceiveId)
+        val msgUrl = "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=$receiveIdType"
         val contentObj = JSONObject().put("text", "【$title】\n$content")
         val sendPayload = JSONObject()
-            .put("receive_id", receiveId)
+            .put("receive_id", trimmedReceiveId)
             .put("msg_type", "text")
             .put("content", contentObj.toString())
 
@@ -1512,7 +1539,8 @@ class MultiChannelForwardWorker(
         val payload = JSONObject()
             .put("text", content)
             .put("secret", secret)
-        postJson(webhook, payload)
+        val res = postJson(webhook, payload)
+        requireTencentCloudAccepted(res)
     }
 
     private fun sendWebsocket(serverUrl: String, token: String, title: String, content: String) {
@@ -1537,9 +1565,11 @@ class MultiChannelForwardWorker(
             "http://${serverUrl.removePrefix("ws://")}"
         }
         ForwardingUrlPolicy.requireAllowed(policyUrl, serverUrl.startsWith("ws://"))
-        val latch = CountDownLatch(1)
+        val openLatch = CountDownLatch(1)
+        val closeLatch = CountDownLatch(1)
         val opened = AtomicBoolean(false)
         val sent = AtomicBoolean(false)
+        val closedCleanly = AtomicBoolean(false)
         val failure = AtomicReference<Throwable?>(null)
         val client = ForwardingHttpClient.webSocketClient(connectTimeoutSec = 10L, readTimeoutSec = 12L)
         val request = Request.Builder().url(serverUrl).apply {
@@ -1551,21 +1581,56 @@ class MultiChannelForwardWorker(
         val ws = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 opened.set(true)
-                sent.set(webSocket.send(payload.toString()))
+                val queued = webSocket.send(payload.toString())
+                sent.set(queued)
+                openLatch.countDown()
+                if (!queued) {
+                    webSocket.cancel()
+                    closeLatch.countDown()
+                    return
+                }
                 webSocket.close(1000, "sent")
-                latch.countDown()
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(code, reason)
+                closedCleanly.set(true)
+                closeLatch.countDown()
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                closedCleanly.set(true)
+                closeLatch.countDown()
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                failure.set(if (!opened.get() && t is java.io.IOException) PreSubmitNetworkFailure(t) else t)
-                latch.countDown()
+                if (!closedCleanly.get()) {
+                    failure.compareAndSet(
+                        null,
+                        if (!opened.get() && t is java.io.IOException) PreSubmitNetworkFailure(t) else t,
+                    )
+                }
+                openLatch.countDown()
+                closeLatch.countDown()
             }
         })
-        val completed = latch.await(12, TimeUnit.SECONDS)
-        if (!completed) ws.cancel()
-        check(completed) { "WebSocket 连接超时" }
+        val connected = openLatch.await(10, TimeUnit.SECONDS)
+        if (!connected) {
+            ws.cancel()
+            failure.get()?.let { throw it }
+            throw PreSubmitNetworkFailure(java.net.SocketTimeoutException("WebSocket 连接超时"))
+        }
         failure.get()?.let { throw it }
         check(sent.get()) { "WebSocket 消息未能加入发送队列" }
+        val closeCompleted = closeLatch.await(4, TimeUnit.SECONDS)
+        if (!closeCompleted) {
+            val remainingBytes = ws.queueSize()
+            ws.cancel()
+            failure.get()?.let { throw it }
+            check(remainingBytes == 0L) { "WebSocket 消息发送超时（尚有 $remainingBytes 字节未写出）" }
+        } else {
+            failure.get()?.let { throw it }
+        }
     }
 
     private fun sendCustomWebhook(
@@ -1587,7 +1652,7 @@ class MultiChannelForwardWorker(
         successRule.validate()
         require(url.isNotBlank()) { "自定义 Webhook URL 不能为空" }
         val normalizedUrl = url.trim()
-        ForwardingUrlPolicy.requireAllowed(normalizedUrl, normalizedUrl.startsWith("http://", ignoreCase = true))
+        val allowPrivateHttp = normalizedUrl.startsWith("http://", ignoreCase = true)
         val method = methodValue.trim().uppercase().ifBlank { "POST" }
         require(method in setOf("GET", "POST", "PUT")) { "请求方式仅支持 GET、POST 或 PUT" }
         val contentType = contentTypeValue.trim().ifBlank { "application/json" }
@@ -1602,22 +1667,24 @@ class MultiChannelForwardWorker(
         val receiver = if (subscriptionId >= 0) {
             receivedSimSnapshot()?.receiverNumber ?: ForwardingMessageFormatter.getReceiverNumber(applicationContext, MultiForwardConfig(applicationContext), subscriptionId)
         } else ""
-        fun urlEncoded(value: String): String = URLEncoder.encode(value, "UTF-8")
+        fun percentEncoded(value: String): String = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+        fun formEncoded(value: String): String = URLEncoder.encode(value, "UTF-8")
         fun encoded(value: String): String = when {
-            method == "GET" -> urlEncoded(value)
+            method == "GET" -> percentEncoded(value)
             contentType.contains("json", ignoreCase = true) -> JSONObject.quote(value).removeSurrounding("\"")
-            contentType.contains("x-www-form-urlencoded", ignoreCase = true) -> urlEncoded(value)
+            contentType.contains("x-www-form-urlencoded", ignoreCase = true) -> formEncoded(value)
             else -> value
         }
         val renderedBaseUrl = WebhookTemplateRenderer.render(
             normalizedUrl,
             mapOf(
-                "title" to urlEncoded(title), "msg" to urlEncoded(content),
-                "from" to urlEncoded(sender), "time" to urlEncoded(time),
-                "sim" to urlEncoded(sim), "sim_slot" to urlEncoded(simSlot),
-                "receiver" to urlEncoded(receiver)
+                "title" to percentEncoded(title), "msg" to percentEncoded(content),
+                "from" to percentEncoded(sender), "time" to percentEncoded(time),
+                "sim" to percentEncoded(sim), "sim_slot" to percentEncoded(simSlot),
+                "receiver" to percentEncoded(receiver)
             )
         )
+        ForwardingUrlPolicy.requireAllowed(renderedBaseUrl, allowPrivateHttp)
         val effectiveTemplate = if (method == "GET" &&
             (bodyTemplate.isBlank() || bodyTemplate.trim() == MultiForwardConfig.DEFAULT_CUSTOM_WEBHOOK_BODY)
         ) {
@@ -1635,7 +1702,9 @@ class MultiChannelForwardWorker(
             )
         )
         val requestUrl = if (method == "GET" && rendered.isNotBlank()) {
-            WebhookRequestUrl.appendQuery(renderedBaseUrl, rendered)
+            WebhookRequestUrl.appendQuery(renderedBaseUrl, rendered).also {
+                ForwardingUrlPolicy.requireAllowed(it, allowPrivateHttp)
+            }
         } else renderedBaseUrl
         val customHeaders = LinkedHashMap<String, String>()
         customHeaders["Accept"] = "application/json, text/plain, */*"
@@ -1732,6 +1801,7 @@ class MultiChannelForwardWorker(
                 incomingBody = incomingBody,
                 currentSource = smsDirectSource,
                 rawIncomingBodyHash = rawIncomingBodyHash,
+                context = applicationContext,
             )
         ) {
             "检测到短信内容与本机近期发出的直发短信一致，已拦截回环转发，避免循环扣费"
@@ -1773,13 +1843,33 @@ class MultiChannelForwardWorker(
                 triggerType = triggerType,
                 beforeBillableSubmit = { token ->
                     before(token)
-                    SmsDirectSendGuard.recordOutboundContent(content, smsDirectSource)
+                    SmsDirectSendGuard.recordOutboundContent(content, smsDirectSource, context = applicationContext)
                 }
             )
         }
     }
 
-    private fun markSmsAsRead(context: Context, threadId: Long, sender: String) {
+    private fun parseProviderSmsId(workId: String): Long {
+        if (!workId.startsWith("sms-") || workId.startsWith("sms-minimal-") || workId.startsWith("sms-notify-")) {
+            return -1L
+        }
+        val rest = workId.removePrefix("sms-")
+        val digits = rest.takeWhile { it in '0'..'9' }
+        if (digits.isEmpty() || (rest.length > digits.length && rest[digits.length] != '-')) {
+            return -1L
+        }
+        return digits.toLongOrNull()
+            ?.takeIf { it in 1 until org.fossify.messages.services.IncomingSmsService.SYNTHETIC_MESSAGE_BASE }
+            ?: -1L
+    }
+
+    private fun markSmsAsRead(
+        context: Context,
+        threadId: Long,
+        sender: String,
+        providerMessageId: Long = -1L,
+        receivedAt: Long = 0L,
+    ) {
         try {
             var targetThreadId = threadId
             if (targetThreadId <= 0L && sender.isNotBlank()) {
@@ -1787,12 +1877,100 @@ class MultiChannelForwardWorker(
                     android.provider.Telephony.Threads.getOrCreateThreadId(context, sender)
                 }.getOrDefault(0L)
             }
+            if (providerMessageId > 0L) {
+                val msgUri = android.content.ContentUris.withAppendedId(
+                    android.provider.Telephony.Sms.CONTENT_URI,
+                    providerMessageId,
+                )
+                val values = android.content.ContentValues(1).apply {
+                    put(android.provider.Telephony.Sms.READ, 1)
+                    put(android.provider.Telephony.Sms.SEEN, 1)
+                }
+                runCatching {
+                    context.contentResolver.update(
+                        msgUri,
+                        values,
+                        "${android.provider.Telephony.Sms.READ} = 0",
+                        null,
+                    )
+                }
+                val localMsg = runCatching { context.messagesDB.getMessageWithId(providerMessageId) }.getOrNull()
+                if (localMsg != null && !localMsg.read) {
+                    runCatching { context.messagesDB.insertOrUpdate(localMsg.copy(read = true)) }
+                }
+                if (targetThreadId <= 0L && localMsg != null && localMsg.threadId > 0L) {
+                    targetThreadId = localMsg.threadId
+                }
+                if (targetThreadId > 0L) {
+                    val roomUnread = runCatching {
+                        context.messagesDB.countUnreadNonRecycledInboxMessages(targetThreadId)
+                    }.getOrDefault(0)
+                    val providerUnread = if (targetThreadId < org.fossify.messages.services.IncomingSmsService.SYNTHETIC_MESSAGE_BASE) {
+                        runCatching {
+                            context.contentResolver.query(
+                                android.provider.Telephony.Sms.CONTENT_URI,
+                                arrayOf(android.provider.Telephony.Sms._ID),
+                                "${android.provider.Telephony.Sms.THREAD_ID} = ? AND ${android.provider.Telephony.Sms.TYPE} = ? AND ${android.provider.Telephony.Sms.READ} = 0",
+                                arrayOf(
+                                    targetThreadId.toString(),
+                                    android.provider.Telephony.Sms.MESSAGE_TYPE_INBOX.toString(),
+                                ),
+                                null,
+                            )?.use { it.count } ?: 0
+                        }.getOrDefault(0)
+                    } else 0
+                    val remainingUnread = maxOf(roomUnread, providerUnread)
+                    val existingConv = runCatching {
+                        context.conversationsDB.getConversationWithThreadId(targetThreadId)
+                    }.getOrNull()
+                    if (existingConv != null) {
+                        runCatching {
+                            context.conversationsDB.insertOrUpdate(
+                                existingConv.copy(
+                                    read = remainingUnread == 0,
+                                    unreadCount = remainingUnread,
+                                )
+                            )
+                        }
+                    } else if (remainingUnread == 0) {
+                        runCatching { context.conversationsDB.markRead(targetThreadId) }
+                    }
+                    if (remainingUnread == 0) {
+                        context.notificationManager.cancel(targetThreadId.hashCode())
+                    }
+                    refreshMessages()
+                    refreshConversations()
+                }
+                Log.d(TAG, "markSmsAsRead: message $providerMessageId marked read (thread=$targetThreadId)")
+                return
+            }
             if (targetThreadId > 0L) {
-                context.notificationManager.cancel(targetThreadId.hashCode())
-                context.markThreadMessagesRead(targetThreadId)
-                context.conversationsDB.markRead(targetThreadId)
-                refreshConversations()
-                Log.d(TAG, "markSmsAsRead: thread $targetThreadId marked as read")
+                val hasNewerUnread = if (receivedAt > 0L &&
+                    targetThreadId < org.fossify.messages.services.IncomingSmsService.SYNTHETIC_MESSAGE_BASE
+                ) {
+                    runCatching {
+                        context.contentResolver.query(
+                            android.provider.Telephony.Sms.CONTENT_URI,
+                            arrayOf(android.provider.Telephony.Sms._ID),
+                            "${android.provider.Telephony.Sms.THREAD_ID} = ? AND ${android.provider.Telephony.Sms.TYPE} = ? AND ${android.provider.Telephony.Sms.READ} = 0 AND ${android.provider.Telephony.Sms.DATE} > ?",
+                            arrayOf(
+                                targetThreadId.toString(),
+                                android.provider.Telephony.Sms.MESSAGE_TYPE_INBOX.toString(),
+                                (receivedAt + 2_000L).toString(),
+                            ),
+                            null,
+                        )?.use { it.moveToFirst() } ?: false
+                    }.getOrDefault(false)
+                } else false
+                if (!hasNewerUnread) {
+                    context.notificationManager.cancel(targetThreadId.hashCode())
+                    if (targetThreadId < org.fossify.messages.services.IncomingSmsService.SYNTHETIC_MESSAGE_BASE) {
+                        context.markThreadMessagesRead(targetThreadId)
+                    }
+                    context.conversationsDB.markRead(targetThreadId)
+                    refreshConversations()
+                    Log.d(TAG, "markSmsAsRead: thread $targetThreadId marked as read")
+                }
             }
         } catch (t: Throwable) {
             Log.w(TAG, "Failed to mark SMS as read for sender $sender, threadId $threadId", t)
@@ -1826,12 +2004,40 @@ class MultiChannelForwardWorker(
         const val KEY_RULE_ID = "rule_id"
         const val KEY_ACTION_ID = "action_id"
         private const val KEY_BODY_ALREADY_RENDERED = "body_already_rendered"
+        private const val KEY_RAW_SMS_BODY = "raw_sms_body"
         private const val KEY_RAW_BODY_HASH = "raw_body_hash"
         private const val KEY_ALLOW_SIM_LABEL_PREFIX = "allow_sim_label_prefix"
         private const val KEY_IS_NETWORK_FAILOVER = "is_network_failover"
         private const val SMTP_TIMEOUT_MS = 12_000
         /** 规则启用但无任何渠道命中时，与 null（未启用规则）区分 */
         const val RULE_BLOCK_ALL = "__BLOCK_ALL__"
+
+        internal fun inferFeishuReceiveIdType(receiveId: String): String {
+            val trimmed = receiveId.trim()
+            return when {
+                trimmed.startsWith("oc_") -> "chat_id"
+                trimmed.startsWith("on_") -> "union_id"
+                trimmed.startsWith("ou_") -> "open_id"
+                '@' in trimmed -> "email"
+                else -> "user_id"
+            }
+        }
+
+        internal fun requireTencentCloudAccepted(res: JSONObject) {
+            val businessCode = when {
+                res.has("errcode") -> res.optInt("errcode", -1)
+                res.has("code") -> res.optInt("code", -1)
+                res.has("ret") -> res.optInt("ret", -1)
+                else -> 0
+            }
+            check(businessCode == 0) {
+                val errMsg = res.optString("errmsg")
+                    .ifBlank { res.optString("message") }
+                    .ifBlank { res.optString("msg") }
+                    .ifBlank { "错误码 $businessCode" }
+                "腾讯云告警接口拒绝请求：$errMsg"
+            }
+        }
 
         private fun decodeRuleAllowedChannels(raw: String): Set<String>? = when {
             raw.isBlank() -> null
@@ -2060,11 +2266,35 @@ class MultiChannelForwardWorker(
                 subscriptionId = subscriptionId,
                 isTest = isTest,
             )
+            val uniqueWorkName = "multi-forward-$uniqueId-$effectiveChannel"
+            val existingRecord = history.record(historyRecordId)
+            if (existingRecord != null &&
+                existingRecord.status == ForwardingHistoryStore.STATUS_UNKNOWN &&
+                existingRecord.attempts == 0 &&
+                history.retryPayload(historyRecordId) == null
+            ) {
+                val alreadyInWorkManager = runCatching {
+                    androidx.work.WorkManager.getInstance(context.applicationContext)
+                        .getWorkInfosForUniqueWork(uniqueWorkName)
+                        .get(2, TimeUnit.SECONDS)
+                        .isNotEmpty()
+                }.getOrDefault(true)
+                if (!alreadyInWorkManager) {
+                    history.reopenUnadmittedUnknown(historyRecordId)
+                } else {
+                    history.recordVerifiedSubmission(historyRecordId)
+                }
+            }
             // Existing delivery owners keep their state; duplicate events must not reopen a
             // finished task.
             if (history.record(historyRecordId)?.let { it.status != ForwardingHistoryStore.STATUS_QUEUED || it.attempts > 0 } == true) return
             Log.d(TAG, "enqueueSingle: channel=$targetChannel, instance=$targetInstanceId, historyId=$historyRecordId, workId=$uniqueId")
-            val safeBody = WorkPayloadText.fitUtf8(body, 6000)
+            val rawSmsBodyToPersist = if (rawBody.isNotBlank() && rawBody != body) {
+                WorkPayloadText.fitUtf8(rawBody, 2500)
+            } else {
+                ""
+            }
+            val safeBody = WorkPayloadText.fitUtf8(body, if (rawSmsBodyToPersist.isEmpty()) 6000 else 4500)
             val delaySeconds = if (!isTest) multiConfig.forwardingDelaySeconds else 0
             val capturedSim = originalSim
                     ?: org.fossify.messages.messaging
@@ -2082,12 +2312,16 @@ class MultiChannelForwardWorker(
                 .put("allowSimLabelPrefix", allowSimLabelPrefix)
                 .put("smsDirectSource", stableSmsDirectSource)
                 .put("rawBodyHash", rawBodyHash)
+                .apply {
+                    if (rawSmsBodyToPersist.isNotEmpty()) put("rawSmsBody", rawSmsBodyToPersist)
+                }
                 .put("slot", capturedSim.slotIndex).put("sim", capturedSim.description)
                 .put("receiver", capturedSim.receiverNumber).put("label", capturedSim.customLabel)
             val requestData = runCatching {
                 workDataOf(
                     KEY_SENDER to sender.take(256),
                     KEY_BODY to safeBody,
+                    KEY_RAW_SMS_BODY to rawSmsBodyToPersist,
                     KEY_RAW_BODY_HASH to rawBodyHash,
                     KEY_RECEIVED_AT to receivedAt,
                     KEY_SUBSCRIPTION_ID to subscriptionId,
@@ -2142,7 +2376,7 @@ class MultiChannelForwardWorker(
                 requestBuilder.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
             }
             val request = requestBuilder.build()
-            ForwardingWorkScheduler.enqueue(context, "multi-forward-$uniqueId-$effectiveChannel", request, historyRecordId,
+            ForwardingWorkScheduler.enqueue(context, uniqueWorkName, request, historyRecordId,
                 input = requestData, retryPayload = retryPayload, notBefore = System.currentTimeMillis() + delaySeconds * 1000L,
                 repairAllowed = !isTest && groupPlan.isBlank() && constraintChannel in ForwardingChannels.networkChannels,
                 retryOf = retryOf)

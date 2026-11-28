@@ -12,13 +12,14 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 飞书官方长连接协议适配器。
  *
  * 飞书长连接不是普通 JSON WebSocket：连接地址由 bootstrap 接口动态下发，消息使用
  * protobuf 二进制帧，并包含握手、心跳、分片与 ACK。底层协议交给官方 SDK，
- * 本类只负责把 im.message.receive_v1 转换成应用内部的远程短信指令。
+ * 本类只负责把 im.message.receive_v1 转换成应用内部的远程短信/状态查询指令。
  */
 class FeishuStreamClient(
     private val appId: String,
@@ -31,6 +32,7 @@ class FeishuStreamClient(
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(20, TimeUnit.SECONDS)
         .build()
     private val running = AtomicBoolean(false)
 
@@ -40,6 +42,7 @@ class FeishuStreamClient(
     private var workerThread: Thread? = null
     @Volatile
     private var botOpenId: String? = null
+    private val lastBotIdentityAttemptAt = AtomicLong(0L)
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
@@ -61,7 +64,12 @@ class FeishuStreamClient(
                         .autoReconnect(true)
                         .source("android-sms-forwarder")
                         .onReconnecting { if (running.get()) onStatus("飞书连接已断开，正在重连…") }
-                        .onReconnected { if (running.get()) onStatus("已重新连接 · 等待飞书机器人指令") }
+                        .onReconnected {
+                            if (running.get()) {
+                                ensureBotOpenIdResolved(force = true)
+                                onStatus("已重新连接 · 等待飞书机器人指令")
+                            }
+                        }
                         .build()
                     if (!running.get() || workerThread !== Thread.currentThread()) {
                         client.close()
@@ -70,14 +78,12 @@ class FeishuStreamClient(
                     streamClient = client
                     client.start()
                     client.awaitReady(CONNECT_TIMEOUT_MS)
-                    val botIdentityResolved = runCatching { resolveBotOpenId() }
-                        .onFailure { Log.w(TAG, "Feishu bot identity resolution failed", it) }
-                        .isSuccess
+                    val botIdentityResolved = ensureBotOpenIdResolved(force = true)
                     if (running.get()) {
                         onStatus(if (botIdentityResolved) {
                             "已连接 · 等待飞书机器人指令"
                         } else {
-                            "已连接 · 群聊 @ 身份暂时无法验证，单聊仍可用"
+                            "已连接 · 群聊 @ 身份待稍后自动重试验证，单聊可用"
                         })
                     }
                     break
@@ -124,6 +130,18 @@ class FeishuStreamClient(
         http.connectionPool.evictAll()
     }
 
+    private fun ensureBotOpenIdResolved(force: Boolean = false): Boolean {
+        if (!botOpenId.isNullOrBlank()) return true
+        val now = System.currentTimeMillis()
+        val prev = lastBotIdentityAttemptAt.get()
+        if (!force && now - prev < BOT_IDENTITY_RETRY_INTERVAL_MS) return false
+        if (!lastBotIdentityAttemptAt.compareAndSet(prev, now) && !force) return !botOpenId.isNullOrBlank()
+        if (force) lastBotIdentityAttemptAt.set(now)
+        return runCatching { resolveBotOpenId() }
+            .onFailure { Log.w(TAG, "Feishu bot identity resolution failed", it) }
+            .isSuccess && !botOpenId.isNullOrBlank()
+    }
+
     private fun handleMessage(event: P2MessageReceiveV1) {
         if (!running.get()) return
         val data = event.event ?: return
@@ -148,6 +166,9 @@ class FeishuStreamClient(
             else -> "" to ""
         }
         val mentions = message.mentions
+        if (botOpenId.isNullOrBlank() && !mentions.isNullOrEmpty()) {
+            ensureBotOpenIdResolved(force = false)
+        }
         val isMentioned = FeishuBotIdentity.isBotMentioned(
             botOpenId,
             mentions?.map { it.id?.openId.orEmpty() }.orEmpty(),
@@ -159,8 +180,10 @@ class FeishuStreamClient(
             textContent,
             mentions?.map { it.key.orEmpty() }.orEmpty(),
         )
+        val strippedCleanText = RemoteSmsCommand.stripLeadingMentionBeforePrefix(cleanText, customPrefix)
 
-        val identityKind = DingTalkWhitelistRequest.parseKind(cleanText)
+        val identityKind = DingTalkWhitelistRequest.parseKind(strippedCleanText)
+            ?: DingTalkWhitelistRequest.parseKind(cleanText)
         if (identityKind != null) {
             val chatId = message.chatId.orEmpty()
             onWhitelistRequest(BotWhitelistRequest(messageId, identityKind, "飞书", senderId, senderIdType,
@@ -169,7 +192,13 @@ class FeishuStreamClient(
             return
         }
 
-        RemoteSmsCommand.parse(cleanText, customPrefix)?.let { command ->
+        val parsedCmd = RemoteSmsCommand.parse(strippedCleanText, customPrefix)
+            ?: RemoteSmsCommand.parse(cleanText, customPrefix)
+        val isQuery = parsedCmd == null && (
+            RemoteQueryExecutor.parseQuery(strippedCleanText, customPrefix) != null ||
+                RemoteQueryExecutor.parseQuery(cleanText, customPrefix) != null
+            )
+        if (parsedCmd != null || isQuery) {
             val rawCreateTime = message.createTime?.trim()?.toLongOrNull() ?: 0L
             val createdAt = when {
                 rawCreateTime >= 1_000_000_000_000L -> rawCreateTime
@@ -180,8 +209,8 @@ class FeishuStreamClient(
                 onCommand(
                     FeishuRemoteCommand(
                         messageId = messageId,
-                        command = command,
-                        rawContent = cleanText,
+                        command = parsedCmd ?: RemoteSmsCommand("", ""),
+                        rawContent = strippedCleanText,
                         senderId = senderId,
                         senderIdType = senderIdType,
                         chatId = message.chatId.orEmpty(),
@@ -281,12 +310,13 @@ class FeishuStreamClient(
         private const val CONNECT_TIMEOUT_MS = 20_000L
         private const val INITIAL_RETRY_DELAY_MS = 5_000L
         private const val MAX_RETRY_DELAY_MS = 60_000L
+        private const val BOT_IDENTITY_RETRY_INTERVAL_MS = 15_000L
     }
 }
 
 data class FeishuRemoteCommand(
     val messageId: String,
-    val command: RemoteSmsCommand,
+    val command: RemoteSmsCommand = RemoteSmsCommand("", ""),
     val rawContent: String = "",
     val senderId: String = "",
     val senderIdType: String = "",

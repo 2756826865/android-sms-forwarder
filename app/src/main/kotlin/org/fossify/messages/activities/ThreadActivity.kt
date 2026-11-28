@@ -551,9 +551,7 @@ class ThreadActivity : SimpleActivity() {
                 emptyList()
             }
             clearExpiredScheduledMessages(threadId, messages)
-            messages = messages
-                .filterNot { it.isScheduled && it.millis() < System.currentTimeMillis() }
-                .toSortedMessages()
+            messages = messages.toSortedMessages()
             if (messages.size > MESSAGES_LIMIT) {
                 messages = messages.takeLast(MESSAGES_LIMIT)
             }
@@ -633,7 +631,7 @@ class ThreadActivity : SimpleActivity() {
                         reconciledReals.add(matchedReal)
                         runCatching {
                             messagesDB.insertOrIgnore(matchedReal)
-                            messagesDB.delete(cached.id)
+                            messagesDB.deleteByKey(cached.id, cached.isMMS)
                         }
                     }
                     matchedReal == null
@@ -892,13 +890,13 @@ class ThreadActivity : SimpleActivity() {
         messagesToRemove.forEach { message ->
             val messageId = message.id
             if (message.isScheduled) {
-                deleteScheduledMessage(messageId)
+                deleteScheduledMessage(messageId, message.isMMS)
                 cancelScheduleSendPendingIntent(messageId)
             } else {
                 if (toRecycleBin) {
-                    moveMessageToRecycleBin(messageId)
+                    moveMessageToRecycleBin(messageId, message.isMMS)
                 } else if (fromRecycleBin) {
-                    restoreMessageFromRecycleBin(messageId)
+                    restoreMessageFromRecycleBin(messageId, message.isMMS)
                 } else {
                     deleteMessage(messageId, message.isMMS)
                 }
@@ -1588,9 +1586,10 @@ class ThreadActivity : SimpleActivity() {
     }
 
     private fun renameConversation() {
-        RenameConversationDialog(this, conversation!!) { title ->
+        val conv = conversation ?: return
+        RenameConversationDialog(this, conv) { title ->
             ensureBackgroundThread {
-                conversation = renameConversation(conversation!!, newTitle = title)
+                conversation = renameConversation(conv, newTitle = title)
                 runOnUiThread {
                     setupThreadTitle()
                 }
@@ -1815,7 +1814,33 @@ class ThreadActivity : SimpleActivity() {
 
     private fun getAttachmentSelections() = getAttachmentsAdapter()?.attachments ?: emptyList()
 
+    private fun isForbiddenPrivateAttachmentUri(uri: Uri): Boolean {
+        val scheme = uri.scheme
+        if (scheme.equals("file", ignoreCase = true) || (scheme == null && uri.path?.startsWith("/") == true)) {
+            val rawPath = uri.path ?: return true
+            val canonicalPath = runCatching { File(rawPath).canonicalPath }.getOrNull() ?: return true
+            val privateDirs = listOfNotNull(
+                applicationInfo.dataDir,
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) applicationInfo.deviceProtectedDataDir else null
+            ).map { dir -> runCatching { File(dir).canonicalPath }.getOrDefault(dir) }
+            if (privateDirs.any { dir -> canonicalPath == dir || canonicalPath.startsWith("$dir${File.separator}") }) {
+                return true
+            }
+            val myUid = android.os.Process.myUid()
+            val ownedBySelf = runCatching { android.system.Os.stat(canonicalPath).st_uid == myUid }.getOrDefault(false) ||
+                runCatching { android.system.Os.lstat(rawPath).st_uid == myUid }.getOrDefault(false)
+            if (ownedBySelf) {
+                return true
+            }
+        }
+        return false
+    }
+
     private fun addAttachment(uri: Uri) {
+        if (isForbiddenPrivateAttachmentUri(uri)) {
+            toast(org.fossify.commons.R.string.unknown_error_occurred)
+            return
+        }
         val id = uri.toString()
         if (getAttachmentSelections().any { it.id == id }) {
             toast(R.string.duplicate_item_warning)
@@ -1866,16 +1891,20 @@ class ThreadActivity : SimpleActivity() {
     }
 
     private fun saveAttachments(resultData: Intent) {
-        applicationContext.contentResolver.takePersistableUriPermission(
-            resultData.data!!, FLAG_GRANT_READ_URI_PERMISSION or FLAG_GRANT_WRITE_URI_PERMISSION
-        )
         val destinationUri = resultData.data ?: return
+        val toSave = pendingAttachmentsToSave
+        if (toSave.isNullOrEmpty()) return
+        runCatching {
+            applicationContext.contentResolver.takePersistableUriPermission(
+                destinationUri, FLAG_GRANT_READ_URI_PERMISSION or FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        }
         ensureBackgroundThread {
             try {
                 if (DocumentsContract.isTreeUri(destinationUri)) {
                     val outputDir = DocumentFile.fromTreeUri(this, destinationUri)
                         ?: return@ensureBackgroundThread
-                    pendingAttachmentsToSave?.forEach { attachment ->
+                    toSave.forEach { attachment ->
                         val documentFile = outputDir.createFile(
                             attachment.mimetype,
                             attachment.filename.takeIf { it.isNotBlank() }
@@ -1884,7 +1913,7 @@ class ThreadActivity : SimpleActivity() {
                         copyToUri(src = attachment.getUri(), dst = documentFile.uri)
                     }
                 } else {
-                    copyToUri(pendingAttachmentsToSave!!.first().getUri(), resultData.data!!)
+                    copyToUri(toSave.first().getUri(), destinationUri)
                 }
 
                 toast(org.fossify.commons.R.string.file_saved)
@@ -2067,8 +2096,8 @@ class ThreadActivity : SimpleActivity() {
                     val synced = syncThreadToLocal(threadId, address = number)
                     val localMsgs = messagesDB.getThreadMessages(threadId)
 
-                    // Prefer the local pending record when the same provider ID is present.
-                    val byId = (localMsgs + synced).associateBy { it.id }.toMutableMap()
+                    // Prefer the local pending record when the same provider key is present.
+                    val byId = (localMsgs + synced).associateBy { it.getStableId() }.toMutableMap()
                     messages = byId.values.toList().toSortedMessages()
 
                     val newItems = getThreadItems()
@@ -2099,7 +2128,7 @@ class ThreadActivity : SimpleActivity() {
 
     private fun insertOrUpdateMessage(message: Message) {
         val updatedMessages = messages.toSortedMessages().toMutableList()
-        val messageIndex = updatedMessages.indexOfFirst { it.id == message.id }
+        val messageIndex = updatedMessages.indexOfFirst { it.id == message.id && it.isMMS == message.isMMS }
         if (messageIndex != -1) {
             updatedMessages[messageIndex] = message
         } else {
@@ -2263,8 +2292,11 @@ class ThreadActivity : SimpleActivity() {
         ensureBackgroundThread {
             val synBase = org.fossify.messages.services.IncomingSmsService.SYNTHETIC_MESSAGE_BASE
             val messageSnapshot = messages.toSortedMessages()
-            val lastMaxId = messageSnapshot
-                .filter { !it.isScheduled && it.id < synBase }
+            val lastMaxSmsId = messageSnapshot
+                .filter { !it.isScheduled && !it.isMMS && it.id < synBase }
+                .maxByOrNull { it.id }?.id ?: 0L
+            val lastMaxMmsId = messageSnapshot
+                .filter { !it.isScheduled && it.isMMS && it.id < synBase }
                 .maxByOrNull { it.id }?.id ?: 0L
             val providerParticipantsChanged = reconcileProviderParticipants()
             val resolvedThreadId = getThreadId(participants.getAddresses().toSet())
@@ -2316,7 +2348,7 @@ class ThreadActivity : SimpleActivity() {
                         reconciledRealIds.add(matchedReal.id)
                         runCatching {
                             messagesDB.insertOrIgnore(matchedReal)
-                            messagesDB.delete(syn.id)
+                            messagesDB.deleteByKey(syn.id, syn.isMMS)
                         }
                     }
                     matchedReal == null
@@ -2325,7 +2357,6 @@ class ThreadActivity : SimpleActivity() {
             messages = newMessages.apply {
                 addAll(activeSynthetics)
                 val scheduledMessages = messagesDB.getScheduledThreadMessages(threadId)
-                    .filterNot { it.isScheduled && it.millis() < System.currentTimeMillis() }
                 addAll(scheduledMessages)
                 if (config.useRecycleBin) {
                     val recycledMessages = messagesDB.getThreadMessagesFromRecycleBin(threadId).toSet()
@@ -2334,7 +2365,8 @@ class ThreadActivity : SimpleActivity() {
             }.distinctBy { it.getStableId() }.toSortedMessages()
 
             messages.filter {
-                !it.isScheduled && it.id < synBase && (it.id > lastMaxId || it.id in reconciledRealIds)
+                val threshold = if (it.isMMS) lastMaxMmsId else lastMaxSmsId
+                !it.isScheduled && it.id < synBase && (it.id > threshold || (!it.isMMS && it.id in reconciledRealIds))
             }.forEach { latestMessage ->
                 messagesDB.insertOrIgnore(latestMessage)
             }
@@ -2380,12 +2412,12 @@ class ThreadActivity : SimpleActivity() {
             titleId = R.string.scheduled_message
         ) { any ->
             when (any as Int) {
-                TYPE_DELETE -> cancelScheduledMessageAndRefresh(message.id)
+                TYPE_DELETE -> cancelScheduledMessageAndRefresh(message.id, message.isMMS)
                 TYPE_EDIT -> editScheduledMessage(message)
                 TYPE_SEND -> {
                     extractAttachments(message)
                     sendNormalMessage(message.body, message.subscriptionId) {
-                        cancelScheduledMessageAndRefresh(message.id)
+                        cancelScheduledMessageAndRefresh(message.id, message.isMMS)
                     }
                 }
             }
@@ -2410,9 +2442,9 @@ class ThreadActivity : SimpleActivity() {
         showScheduleMessageDialog()
     }
 
-    private fun cancelScheduledMessageAndRefresh(messageId: Long) {
+    private fun cancelScheduledMessageAndRefresh(messageId: Long, isMMS: Boolean? = null) {
         ensureBackgroundThread {
-            deleteScheduledMessage(messageId)
+            deleteScheduledMessage(messageId, isMMS)
             cancelScheduleSendPendingIntent(messageId)
             refreshMessages()
         }
@@ -2445,7 +2477,7 @@ class ThreadActivity : SimpleActivity() {
             setOnClickListener {
                 hideScheduleSendUi()
                 if (scheduledMessage != null) {
-                    cancelScheduledMessageAndRefresh(scheduledMessage!!.id)
+                    cancelScheduledMessageAndRefresh(scheduledMessage!!.id, scheduledMessage!!.isMMS)
                     scheduledMessage = null
                 }
             }

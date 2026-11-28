@@ -368,15 +368,16 @@ open class IncomingSmsService : Service() {
                 )
 
         val multiConfig = MultiForwardConfig(applicationContext)
+        val allConfiguredInstances = runCatching {
+            org.fossify.messages.forwarding.repository.ChannelRepository
+                .getInstance(applicationContext)
+                .getInstances()
+        }.getOrElse { multiConfig.channelInstances() }
         val enabledForwardChannels = buildSet {
             if (receiverStatus.enabled) add(ForwardingChannels.PUSHPLUS)
             addAll(multiConfig.enabledChannelIds())
-            runCatching {
-                org.fossify.messages.forwarding.repository.ChannelRepository
-                    .getInstance(applicationContext)
-                    .getEnabledInstances()
-                    .forEach { add(it.channelType) }
-            }
+            allConfiguredInstances.filter { it.enabled && it.hasDispatchConfiguration() }
+                .forEach { add(it.channelType) }
         }
         // 命中过滤的短信不跑规则求值：它根本不会走到转发阶段，求值结果无人消费（下游
         // `lastDecision` 写入、`registerSkipped`、转发入队全都被 `!filteredOut` 守卫）。
@@ -384,8 +385,11 @@ open class IncomingSmsService : Service() {
         // 没转发的原因是用户过滤规则（黑名单/关键词），写一条"转发规则未允许：X渠道"既误导用户，
         // 又会覆盖掉上一条非过滤短信的真实决策。
         val ruleDecision = if (!filteredOut && rulesConfig.enabled) {
-            ForwardingRuleEngine(rulesConfig.rules) { receivedAt }
-                    .evaluate(
+            ForwardingRuleEngine(
+                rules = rulesConfig.rules,
+                instancesById = allConfiguredInstances.associateBy { it.id },
+                clock = { receivedAt },
+            ).evaluate(
                 sender = address,
                 body = body,
                 subscriptionId = subscriptionId,
@@ -455,7 +459,11 @@ open class IncomingSmsService : Service() {
         }
 
         ShadowRepository.recordStep(this, operationId, "FORWARDING_OBSERVED", "STARTED")
-        val alreadyForwardedByNotification = consumeNotificationForwardMatch(body)
+        val alreadyForwardedByNotification = consumeNotificationForwardMatch(
+            body = body,
+            sender = address,
+            subscriptionId = subscriptionId,
+        )
         if (!filteredOut && !remoteCommandConsumed && alreadyForwardedByNotification) {
             recordNotificationAlreadyForwarded(
                 context = applicationContext,
@@ -482,8 +490,17 @@ open class IncomingSmsService : Service() {
                 customDetail = "处于临时暂停自动转发时段，已仅保存在本机收件箱",
             )
         }
-        val foldedIntoBurstDigest = !filteredOut && !remoteCommandConsumed &&
-            !alreadyForwardedByNotification && !forwardingTemporarilyPaused && hasAnyForwardTarget &&
+        val burstPermittedTargets = if (!filteredOut && !remoteCommandConsumed &&
+            !alreadyForwardedByNotification && !forwardingTemporarilyPaused && hasAnyForwardTarget
+        ) {
+            org.fossify.messages.forwarding.BurstFloodProtector.resolvePermittedNetworkTargetKeys(
+                context = applicationContext,
+                ruleDecision = ruleDecision,
+            )
+        } else {
+            emptySet()
+        }
+        val foldedIntoBurstDigest = burstPermittedTargets.isNotEmpty() &&
             org.fossify.messages.forwarding.BurstFloodProtector.interceptIfFlooding(
                 context = applicationContext,
                 enabled = multiConfig.burstProtectionEnabled,
@@ -491,6 +508,7 @@ open class IncomingSmsService : Service() {
                 sender = address,
                 body = body,
                 receivedAt = receivedAt,
+                targetKeys = burstPermittedTargets,
             )
         if (foldedIntoBurstDigest) {
             recordNotificationAlreadyForwarded(
@@ -650,15 +668,11 @@ open class IncomingSmsService : Service() {
             .build()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            try {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
-                )
-            } catch (_: Exception) {
-                startForeground(NOTIFICATION_ID, notification)
-            }
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+            )
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -819,7 +833,11 @@ open class IncomingSmsService : Service() {
                     }
                     // Provider 写入失败时转发是最后一份拷贝：SmsRecoveryWorker 扫的是 Provider，
                     // 没写进去的消息它不会发现，因此这里仍然必须入队转发（除非被用户规则拦截）。
-                    val alreadyByNotify = consumeNotificationForwardMatch(body)
+                    val alreadyByNotify = consumeNotificationForwardMatch(
+                        body = body,
+                        sender = address,
+                        subscriptionId = subscriptionId,
+                    )
                     if (!filteredOut && routingAllowed && alreadyByNotify) {
                         recordNotificationAlreadyForwarded(
                             context = appContext,
@@ -916,7 +934,11 @@ open class IncomingSmsService : Service() {
                 // Ordinary intake may defer an expensive phase; durable Worker replay must finish
                 // it instead of repeatedly deferring behind its own Provider ownership marker.
                 // Always consume paired notification credit even if filteredOut, preventing stale 60s credit leaks.
-                val alreadyByNotifyPersisted = consumeNotificationForwardMatch(body)
+                val alreadyByNotifyPersisted = consumeNotificationForwardMatch(
+                    body = body,
+                    sender = address,
+                    subscriptionId = subscriptionId,
+                )
                 var budgetBlockedForwarding = false
                 if (filteredOut) {
                     Log.i(TAG, "minimal: skipped forwarding for filtered sender $address (id=$insertedMessageId)")
@@ -1048,21 +1070,27 @@ open class IncomingSmsService : Service() {
         ): ForwardingRuleDecision? {
             val rulesConfig = runCatching { ForwardingRulesConfig(context) }.getOrNull() ?: return null
             if (!rulesConfig.enabled) return null
+            val allInstances = runCatching {
+                org.fossify.messages.forwarding.repository.ChannelRepository
+                    .getInstance(context)
+                    .getInstances()
+            }.getOrElse { runCatching { MultiForwardConfig(context).channelInstances() }.getOrDefault(emptyList()) }
             val enabledChannels = runCatching {
                 buildSet {
                     if (PushPlusConfig(context).enabled) add(ForwardingChannels.PUSHPLUS)
                     addAll(MultiForwardConfig(context).enabledChannelIds())
-                    org.fossify.messages.forwarding.repository.ChannelRepository
-                        .getInstance(context)
-                        .getEnabledInstances()
+                    allInstances.filter { it.enabled && it.hasDispatchConfiguration() }
                         .forEach { add(it.channelType) }
                 }
             }.getOrDefault(emptySet())
             val simSlotIndex = explicitSlotIndex?.takeIf { it >= 0 }
                 ?: ReceivingSubscriptionReader.slotForSubscription(context, subscriptionId)
             return runCatching {
-                ForwardingRuleEngine(rulesConfig.rules) { receivedAt }
-                    .evaluate(
+                ForwardingRuleEngine(
+                    rules = rulesConfig.rules,
+                    instancesById = allInstances.associateBy { it.id },
+                    clock = { receivedAt },
+                ).evaluate(
                     sender = address,
                     body = body,
                     subscriptionId = subscriptionId,
@@ -1171,7 +1199,8 @@ open class IncomingSmsService : Service() {
                     isTest = false,
                     operationId = operationId,
                     targetInstanceId = instance.id,
-                    threadId = threadId
+                    threadId = threadId,
+                    rawBody = body,
                 )
                 enqueued++
             }
@@ -1201,7 +1230,8 @@ open class IncomingSmsService : Service() {
                     allowedChannels = setOf(channel),
                     isTest = false,
                     operationId = operationId,
-                    threadId = threadId
+                    threadId = threadId,
+                    rawBody = body,
                 )
                 enqueued++
             }
@@ -1506,12 +1536,71 @@ open class IncomingSmsService : Service() {
             val subscriptionId: Int,
         )
 
-        private val unmatchedBroadcastTokens = HashMap<String, java.util.ArrayDeque<Long>>()
-        private val unmatchedNotificationTokens = HashMap<String, java.util.ArrayDeque<Long>>()
-        private val pairedBroadcastCredits = HashMap<String, java.util.ArrayDeque<Long>>()
+        private data class CrossPathToken(
+            val timestamp: Long,
+            val senderTail: String,
+            val subscriptionId: Int,
+        )
+
+        private val unmatchedBroadcastTokens = HashMap<String, java.util.ArrayDeque<CrossPathToken>>()
+        private val unmatchedNotificationTokens = HashMap<String, java.util.ArrayDeque<CrossPathToken>>()
+        private val pairedBroadcastCredits = HashMap<String, java.util.ArrayDeque<CrossPathToken>>()
         private val recentBroadcastSignatures = HashMap<String, Pair<String, Long>>()
         private val notifyFallbackSeq = java.util.concurrent.atomic.AtomicLong(0L)
         private val forwardingClaimLock = Any()
+
+        private fun normalizeSenderTail(sender: String): String {
+            val digits = sender.filter { it.isDigit() }
+            if (digits.length < 4) return ""
+            return if (digits.length >= 11 && digits.takeLast(11).startsWith("1")) {
+                digits.takeLast(11)
+            } else {
+                digits.takeLast(10)
+            }
+        }
+
+        private fun compatibleCrossPathTokens(a: CrossPathToken, b: CrossPathToken): Boolean {
+            if (a.subscriptionId >= 0 && b.subscriptionId >= 0 && a.subscriptionId != b.subscriptionId) {
+                return false
+            }
+            if (a.senderTail.isNotEmpty() && b.senderTail.isNotEmpty() && a.senderTail != b.senderTail) {
+                return false
+            }
+            return true
+        }
+
+        private fun removeFirstCompatible(
+            queue: java.util.ArrayDeque<CrossPathToken>?,
+            probe: CrossPathToken,
+        ): CrossPathToken? {
+            if (queue == null || queue.isEmpty()) return null
+            val it = queue.iterator()
+            while (it.hasNext()) {
+                val candidate = it.next()
+                if (compatibleCrossPathTokens(candidate, probe)) {
+                    it.remove()
+                    return candidate
+                }
+            }
+            return null
+        }
+
+        private fun removeLastCompatible(
+            queue: java.util.ArrayDeque<CrossPathToken>?,
+            probe: CrossPathToken,
+        ): Boolean {
+            if (queue == null || queue.isEmpty()) return false
+            val it = queue.descendingIterator()
+            while (it.hasNext()) {
+                val candidate = it.next()
+                if (compatibleCrossPathTokens(candidate, probe)) {
+                    it.remove()
+                    return true
+                }
+            }
+            return false
+        }
+
         private val serviceExecutor = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "incoming-sms-service-worker").apply {
                 isDaemon = true
@@ -1530,11 +1619,11 @@ open class IncomingSmsService : Service() {
         }
 
         private fun pruneCrossPathTokensLocked(nowMs: Long) {
-            fun pruneDequeMap(map: HashMap<String, java.util.ArrayDeque<Long>>, windowMs: Long) {
+            fun pruneDequeMap(map: HashMap<String, java.util.ArrayDeque<CrossPathToken>>, windowMs: Long) {
                 val it = map.entries.iterator()
                 while (it.hasNext()) {
                     val q = it.next().value
-                    while (q.isNotEmpty() && kotlin.math.abs(nowMs - q.peekFirst()!!) > windowMs) {
+                    while (q.isNotEmpty() && kotlin.math.abs(nowMs - q.peekFirst()!!.timestamp) > windowMs) {
                         q.removeFirst()
                     }
                     if (q.isEmpty()) it.remove()
@@ -1561,12 +1650,14 @@ open class IncomingSmsService : Service() {
             body: String,
             sentAt: Long,
             timestamp: Long = System.currentTimeMillis(),
+            subscriptionId: Int = -1,
         ) {
             val clean = body.stripInvisibleAndTrim()
             if (clean.isBlank()) return
+            val token = CrossPathToken(timestamp, normalizeSenderTail(sender), subscriptionId)
             synchronized(forwardingClaimLock) {
                 pruneCrossPathTokensLocked(timestamp)
-                val sig = "${sender.trim()}\u0000$clean\u0000$sentAt"
+                val sig = "${sender.trim()}\u0000$clean\u0000$sentAt\u0000$subscriptionId"
                 val prevSig = recentBroadcastSignatures[sig]
                 if (prevSig != null && prevSig.first != action &&
                     kotlin.math.abs(timestamp - prevSig.second) <= SAME_PDU_DUAL_ACTION_WINDOW_MS
@@ -1575,12 +1666,12 @@ open class IncomingSmsService : Service() {
                 }
                 recentBroadcastSignatures[sig] = action to timestamp
                 val notifQueue = unmatchedNotificationTokens[clean]
-                if (notifQueue != null && notifQueue.isNotEmpty()) {
-                    notifQueue.removeFirst()
-                    if (notifQueue.isEmpty()) unmatchedNotificationTokens.remove(clean)
-                    pairedBroadcastCredits.getOrPut(clean) { java.util.ArrayDeque() }.addLast(timestamp)
+                val matchedNotif = removeFirstCompatible(notifQueue, token)
+                if (matchedNotif != null) {
+                    if (notifQueue != null && notifQueue.isEmpty()) unmatchedNotificationTokens.remove(clean)
+                    pairedBroadcastCredits.getOrPut(clean) { java.util.ArrayDeque() }.addLast(token)
                 } else {
-                    unmatchedBroadcastTokens.getOrPut(clean) { java.util.ArrayDeque() }.addLast(timestamp)
+                    unmatchedBroadcastTokens.getOrPut(clean) { java.util.ArrayDeque() }.addLast(token)
                 }
             }
         }
@@ -1599,46 +1690,60 @@ open class IncomingSmsService : Service() {
             body: String,
             timestamp: Long,
             windowMs: Long = BROADCAST_DEDUPE_WINDOW_MS,
+            sender: String = "",
+            subscriptionId: Int = -1,
         ): Boolean {
             val clean = body.stripInvisibleAndTrim()
             if (clean.isBlank()) return false
+            val probe = CrossPathToken(timestamp, normalizeSenderTail(sender), subscriptionId)
             synchronized(forwardingClaimLock) {
                 pruneCrossPathTokensLocked(timestamp)
                 val q = unmatchedBroadcastTokens[clean] ?: return false
-                return q.any { kotlin.math.abs(timestamp - it) <= windowMs }
+                return q.any {
+                    kotlin.math.abs(timestamp - it.timestamp) <= windowMs && compatibleCrossPathTokens(it, probe)
+                }
             }
         }
 
-        fun claimNotificationSmsForward(body: String, timestamp: Long): Boolean {
+        fun claimNotificationSmsForward(
+            body: String,
+            timestamp: Long,
+            sender: String = "",
+            subscriptionId: Int = -1,
+        ): Boolean {
             val clean = body.stripInvisibleAndTrim()
             if (clean.isBlank()) return false
+            val token = CrossPathToken(timestamp, normalizeSenderTail(sender), subscriptionId)
             synchronized(forwardingClaimLock) {
                 pruneCrossPathTokensLocked(timestamp)
                 val bcastQueue = unmatchedBroadcastTokens[clean]
-                if (bcastQueue != null && bcastQueue.isNotEmpty()) {
-                    bcastQueue.removeFirst()
-                    if (bcastQueue.isEmpty()) unmatchedBroadcastTokens.remove(clean)
+                val matchedBcast = removeFirstCompatible(bcastQueue, token)
+                if (matchedBcast != null) {
+                    if (bcastQueue != null && bcastQueue.isEmpty()) unmatchedBroadcastTokens.remove(clean)
                     return false
                 }
-                unmatchedNotificationTokens.getOrPut(clean) { java.util.ArrayDeque() }.addLast(timestamp)
+                unmatchedNotificationTokens.getOrPut(clean) { java.util.ArrayDeque() }.addLast(token)
                 return true
             }
         }
 
-        fun releaseNotificationSmsForward(body: String) {
+        fun releaseNotificationSmsForward(
+            body: String,
+            sender: String = "",
+            subscriptionId: Int = -1,
+        ) {
             val clean = body.stripInvisibleAndTrim()
             if (clean.isBlank()) return
+            val probe = CrossPathToken(0L, normalizeSenderTail(sender), subscriptionId)
             synchronized(forwardingClaimLock) {
                 val notifQueue = unmatchedNotificationTokens[clean]
-                if (notifQueue != null && notifQueue.isNotEmpty()) {
-                    notifQueue.removeLast()
-                    if (notifQueue.isEmpty()) unmatchedNotificationTokens.remove(clean)
+                if (removeLastCompatible(notifQueue, probe)) {
+                    if (notifQueue != null && notifQueue.isEmpty()) unmatchedNotificationTokens.remove(clean)
                     return
                 }
                 val paired = pairedBroadcastCredits[clean]
-                if (paired != null && paired.isNotEmpty()) {
-                    paired.removeLast()
-                    if (paired.isEmpty()) pairedBroadcastCredits.remove(clean)
+                if (removeLastCompatible(paired, probe)) {
+                    if (paired != null && paired.isEmpty()) pairedBroadcastCredits.remove(clean)
                 }
             }
         }
@@ -1646,25 +1751,25 @@ open class IncomingSmsService : Service() {
         fun consumeNotificationForwardMatch(
             body: String,
             nowMs: Long = System.currentTimeMillis(),
+            sender: String = "",
+            subscriptionId: Int = -1,
         ): Boolean {
             val clean = body.stripInvisibleAndTrim()
             if (clean.isBlank()) return false
+            val probe = CrossPathToken(nowMs, normalizeSenderTail(sender), subscriptionId)
             synchronized(forwardingClaimLock) {
                 pruneCrossPathTokensLocked(nowMs)
                 val paired = pairedBroadcastCredits[clean]
-                if (paired != null && paired.isNotEmpty()) {
-                    paired.removeFirst()
-                    if (paired.isEmpty()) pairedBroadcastCredits.remove(clean)
+                if (removeFirstCompatible(paired, probe) != null) {
+                    if (paired != null && paired.isEmpty()) pairedBroadcastCredits.remove(clean)
                     return true
                 }
                 val notifQueue = unmatchedNotificationTokens[clean]
-                if (notifQueue != null && notifQueue.isNotEmpty()) {
-                    notifQueue.removeFirst()
-                    if (notifQueue.isEmpty()) unmatchedNotificationTokens.remove(clean)
+                if (removeFirstCompatible(notifQueue, probe) != null) {
+                    if (notifQueue != null && notifQueue.isEmpty()) unmatchedNotificationTokens.remove(clean)
                     val bcastQueue = unmatchedBroadcastTokens[clean]
-                    if (bcastQueue != null && bcastQueue.isNotEmpty()) {
-                        bcastQueue.removeFirst()
-                        if (bcastQueue.isEmpty()) unmatchedBroadcastTokens.remove(clean)
+                    if (removeFirstCompatible(bcastQueue, probe) != null) {
+                        if (bcastQueue != null && bcastQueue.isEmpty()) unmatchedBroadcastTokens.remove(clean)
                     }
                     return true
                 }
@@ -1742,7 +1847,7 @@ open class IncomingSmsService : Service() {
                 }
                 return false
             }
-            if (!claimNotificationSmsForward(cleanBody, dedupeNowMs)) {
+            if (!claimNotificationSmsForward(cleanBody, dedupeNowMs, sender = sender, subscriptionId = subscriptionId)) {
                 Log.i(TAG, "Skip notification SMS fallback forward (already paired with broadcast)")
                 return true
             }
@@ -1757,7 +1862,7 @@ open class IncomingSmsService : Service() {
                 if (!hasDigitSender || providerMessageId <= 0L) {
                     // Notification title lacked a real phone number; release claim so broadcast/provider
                     // with the real sender address can evaluate whitelist/contact rules accurately.
-                    releaseNotificationSmsForward(cleanBody)
+                    releaseNotificationSmsForward(cleanBody, sender = sender, subscriptionId = subscriptionId)
                     return false
                 }
                 runCatching {
@@ -1787,7 +1892,7 @@ open class IncomingSmsService : Service() {
             if (!hasDigitSender && looksLikeRemoteSmsCmd) {
                 // Notification only has a contact display name; defer to broadcast so phone-number
                 // whitelist authorization can succeed cleanly.
-                releaseNotificationSmsForward(cleanBody)
+                releaseNotificationSmsForward(cleanBody, sender = sender, subscriptionId = subscriptionId)
                 return false
             }
             val consumedAsRemoteCmd = runCatching {
@@ -1839,7 +1944,7 @@ open class IncomingSmsService : Service() {
                 if (!dispatchedStandaloneSmsDirect) {
                     // Notification may lack real phone number or SIM slot; release claim and omit
                     // SmsForwardingProof so broadcast/recovery with authoritative metadata can evaluate.
-                    releaseNotificationSmsForward(cleanBody)
+                    releaseNotificationSmsForward(cleanBody, sender = sender, subscriptionId = subscriptionId)
                     return false
                 }
                 if (uniqueId.startsWith("sms-") && !uniqueId.startsWith("sms-notify-")) {
@@ -1860,7 +1965,7 @@ open class IncomingSmsService : Service() {
                 allowedInstanceIdsOverride = allowedNotificationInstanceIds,
             )
             if (enqueuedCount <= 0) {
-                releaseNotificationSmsForward(cleanBody)
+                releaseNotificationSmsForward(cleanBody, sender = sender, subscriptionId = subscriptionId)
                 return false
             }
             if (uniqueId.startsWith("sms-") && !uniqueId.startsWith("sms-notify-")) {

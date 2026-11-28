@@ -47,7 +47,7 @@ internal class SmsIngressRecovery(context: Context) {
         db.rawQuery(
                 """
                 SELECT 1 FROM ingress i JOIN ingress_journal j ON i.fingerprint=j.event_key WHERE
-                i.work_id=? AND j.done=1 LIMIT 1
+                i.work_id=? AND j.done=1 AND j.reason<>'payload_unreadable' LIMIT 1
                 """
                     .trimIndent(),
                 arrayOf(workId),
@@ -56,7 +56,7 @@ internal class SmsIngressRecovery(context: Context) {
 
     fun ownsProvider(id: Long, date: Long): Boolean =
         db.rawQuery(
-                "SELECT 1 FROM ingress_journal WHERE provider_id=? AND received_at=? LIMIT 1",
+                "SELECT 1 FROM ingress_journal WHERE provider_id=? AND received_at=? AND reason<>'payload_unreadable' LIMIT 1",
                 arrayOf(id.toString(), date.toString()),
             )
             .use { it.moveToFirst() }

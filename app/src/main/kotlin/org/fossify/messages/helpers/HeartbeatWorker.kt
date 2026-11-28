@@ -57,7 +57,7 @@ class HeartbeatWorker(
         val now = System.currentTimeMillis()
 
         val reportBody = buildReport(applicationContext, multiConfig, now)
-        val uniqueId = "heartbeat-$now"
+        val uniqueId = "heartbeat-${now / 60_000L}"
 
         instances.forEach { instance ->
             MultiChannelForwardWorker.enqueueSingle(
@@ -197,24 +197,33 @@ class HeartbeatWorker(
 
         private const val TAG = "HeartbeatWorker"
         private const val WORK_NAME = "heartbeat_periodic_work"
+        private const val SCHEDULE_PREFS = "heartbeat_worker_schedule"
+        private const val KEY_LAST_INTERVAL_HOURS = "last_interval_hours"
 
         fun sync(context: Context, forceUpdate: Boolean = false) {
-            val config = HeartbeatConfig(context)
-            val workManager = WorkManager.getInstance(context)
+            val appContext = context.applicationContext
+            val config = HeartbeatConfig(appContext)
+            val workManager = WorkManager.getInstance(appContext)
+            val prefs = appContext.getSharedPreferences(SCHEDULE_PREFS, Context.MODE_PRIVATE)
 
             if (!config.enabled) {
+                prefs.edit().remove(KEY_LAST_INTERVAL_HOURS).apply()
                 workManager.cancelUniqueWork(WORK_NAME)
                 return
             }
 
             val interval = config.intervalHours.coerceIn(1, 48).toLong()
+            val prevInterval = prefs.getLong(KEY_LAST_INTERVAL_HOURS, -1L)
+            val intervalActuallyChanged = prevInterval != -1L && prevInterval != interval
+            prefs.edit().putLong(KEY_LAST_INTERVAL_HOURS, interval).apply()
+
             val request = PeriodicWorkRequestBuilder<HeartbeatWorker>(interval, TimeUnit.HOURS)
                 .setInitialDelay(interval, TimeUnit.HOURS)
                 .build()
 
             workManager.enqueueUniquePeriodicWork(
                 WORK_NAME,
-                if (forceUpdate) ExistingPeriodicWorkPolicy.UPDATE else ExistingPeriodicWorkPolicy.KEEP,
+                if (intervalActuallyChanged) ExistingPeriodicWorkPolicy.UPDATE else ExistingPeriodicWorkPolicy.KEEP,
                 request
             )
         }

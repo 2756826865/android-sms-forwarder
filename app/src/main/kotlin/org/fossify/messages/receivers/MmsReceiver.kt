@@ -45,31 +45,46 @@ class MmsReceiver : MmsReceivedReceiver() {
     }
 
     override fun onMessageReceived(context: Context, messageUri: Uri?) {
-        val pendingResult = goAsync()
+        // MmsReceivedReceiver already invoked goAsync() on its own BroadcastReceiver entry;
+        // calling goAsync() a second time returns null. Hold a short bounded WakeLock instead.
         val appContext = context.applicationContext
+        val wakeLock = runCatching {
+            val pm = appContext.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+            pm?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "simple.messenger:mms.received.receiver")
+                ?.apply {
+                    setReferenceCounted(false)
+                    acquire(10_000L)
+                }
+        }.getOrNull()
         val size = appContext.resources.getDimension(R.dimen.notification_large_icon_size).toInt()
-        ensureBackgroundThread {
+        val work: () -> Unit = {
             try {
                 var mms = if (messageUri != null) {
                     appContext.getMMS(messageUri)
                 } else {
                     appContext.getLatestMMS()
-                } ?: return@ensureBackgroundThread
-
-                var address = mms.getSender()?.phoneNumbers?.firstOrNull()?.normalizedNumber
-                    ?: mms.senderPhoneNumber
-                if (address.isBlank() && messageUri != null) {
-                    runCatching { Thread.sleep(250) }
-                    appContext.getMMS(messageUri)?.let { refreshed ->
-                        mms = refreshed
-                        address = refreshed.getSender()?.phoneNumbers?.firstOrNull()?.normalizedNumber
-                            ?: refreshed.senderPhoneNumber
-                    }
                 }
-                handleMmsMessage(appContext, mms, size, address)
+                if (mms != null) {
+                    var address = mms.getSender()?.phoneNumbers?.firstOrNull()?.normalizedNumber
+                        ?: mms.senderPhoneNumber
+                    if (address.isBlank() && messageUri != null) {
+                        runCatching { Thread.sleep(250) }
+                        appContext.getMMS(messageUri)?.let { refreshed ->
+                            mms = refreshed
+                            address = refreshed.getSender()?.phoneNumbers?.firstOrNull()?.normalizedNumber
+                                ?: refreshed.senderPhoneNumber
+                        }
+                    }
+                    handleMmsMessage(appContext, mms!!, size, address)
+                }
             } finally {
-                pendingResult?.finish()
+                runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
             }
+        }
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            ensureBackgroundThread(work)
+        } else {
+            work()
         }
     }
 
@@ -83,17 +98,29 @@ class MmsReceiver : MmsReceivedReceiver() {
         size: Int,
         address: String
     ) {
-        val glideBitmap = try {
-            Glide.with(context)
-                .asBitmap()
-                .load(mms.attachment!!.attachments.first().getUri())
-                .centerCrop()
-                .into(size, size)
-                .get()
-        } catch (e: Exception) {
+        val conversation = context.getConversations(mms.threadId).firstOrNull()
+        if (conversation != null) {
+            runCatching { context.insertOrUpdateConversation(conversation) }
+        }
+        // Dispatch MMS summary forwarding BEFORE Glide image decoding so slow/corrupt attachments
+        // can never delay or starve forwarding under the WakeLock budget.
+        runCatching { forwardIncomingMmsSummaryIfEnabled(context.applicationContext, mms, address) }
+
+        val firstAttachmentUri = mms.attachment?.attachments?.firstOrNull()?.getUri()
+        val glideBitmap = if (firstAttachmentUri != null) {
+            try {
+                Glide.with(context)
+                    .asBitmap()
+                    .load(firstAttachmentUri)
+                    .centerCrop()
+                    .submit(size, size)
+                    .get(2_500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            } catch (_: Exception) {
+                null
+            }
+        } else {
             null
         }
-
 
         val senderName = context.getMyContactsCursor(favoritesOnly = false, withPhoneNumbersOnly = true).use {
             context.getNameFromAddress(address, it)
@@ -108,11 +135,6 @@ class MmsReceiver : MmsReceivedReceiver() {
             bitmap = glideBitmap
         )
 
-        val conversation = context.getConversations(mms.threadId).firstOrNull()
-        if (conversation != null) {
-            runCatching { context.insertOrUpdateConversation(conversation) }
-        }
-        runCatching { forwardIncomingMmsSummaryIfEnabled(context.applicationContext, mms, address) }
         refreshMessages()
         refreshConversations()
     }

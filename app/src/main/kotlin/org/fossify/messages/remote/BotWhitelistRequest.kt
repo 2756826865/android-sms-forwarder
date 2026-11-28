@@ -37,11 +37,51 @@ class BotWhitelistReplyLimiter {
     fun claim(sourceId: String, request: BotWhitelistRequest, now: Long = System.currentTimeMillis()): Boolean {
         if (sourceId.isBlank() || request.messageId.isBlank() || request.replyTarget.isBlank() ||
             (request.isGroup && !request.isMentioned)) return false
+        return claimInternal(
+            sourceId = sourceId,
+            messageId = request.messageId,
+            groupId = request.groupId,
+            userId = request.userId,
+            replyTarget = request.replyTarget,
+            now = now,
+        )
+    }
+
+    @Synchronized
+    fun claimRejection(
+        sourceId: String,
+        messageId: String,
+        groupId: String,
+        userId: String,
+        replyTarget: String,
+        now: Long = System.currentTimeMillis(),
+    ): Boolean {
+        if (sourceId.isBlank() || replyTarget.isBlank()) return false
+        val effectiveMsgId = messageId.ifBlank { "rej-$replyTarget-${now / 30_000L}" }
+        return claimInternal(
+            sourceId = "$sourceId#rej",
+            messageId = effectiveMsgId,
+            groupId = groupId,
+            userId = userId.ifBlank { replyTarget },
+            replyTarget = replyTarget,
+            now = now,
+        )
+    }
+
+    private fun claimInternal(
+        sourceId: String,
+        messageId: String,
+        groupId: String,
+        userId: String,
+        replyTarget: String,
+        now: Long,
+    ): Boolean {
+        if (replyTarget.isBlank()) return false
         messages.entries.removeAll { now - it.value !in 0L..300_000L }
         senders.entries.removeAll { now - it.value !in 0L..30_000L }
-        val messageKey = sourceId to request.messageId
+        val messageKey = sourceId to messageId
         if (messages.containsKey(messageKey)) return false
-        val senderKey = Triple(sourceId, request.groupId, request.userId)
+        val senderKey = Triple(sourceId, groupId, userId)
         if (senders.containsKey(senderKey)) return false
         messages[messageKey] = now
         senders[senderKey] = now

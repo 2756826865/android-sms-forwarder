@@ -312,10 +312,17 @@ class ForwardingRulesSettingsActivity : SimpleActivity() {
     }
 
     private fun updateChannelSummary() {
+        val currentActions = workingRules.getOrNull(selectedRuleIndex)?.actions.orEmpty()
         binding.rulesChannelsSummary.text = selectedChannels
             .map(ForwardingChannels::displayName)
             .joinToString("、")
-            .ifBlank { getString(R.string.forwarding_rules_channels_empty) }
+            .ifBlank {
+                if (currentActions.isNotEmpty()) {
+                    "已绑定 ${currentActions.size} 个通道实例（开发版配置）"
+                } else {
+                    getString(R.string.forwarding_rules_channels_empty)
+                }
+            }
     }
 
     private fun newRule(number: Int) = ForwardingRule(

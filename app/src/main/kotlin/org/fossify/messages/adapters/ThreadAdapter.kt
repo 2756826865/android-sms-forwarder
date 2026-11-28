@@ -109,6 +109,21 @@ class ThreadAdapter(
         private const val MAX_MEDIA_HEIGHT_RATIO = 2
         private const val SIM_BITS = 21
         private const val SIM_MASK = (1L shl SIM_BITS) - 1
+        private const val NO_OTP_SENTINEL = ""
+        private val otpCache = android.util.LruCache<String, String>(256)
+
+        private fun extractOtpCached(body: String): String? {
+            if (body.isBlank()) return null
+            val cached = synchronized(otpCache) { otpCache.get(body) }
+            if (cached != null) {
+                return cached.takeIf { it.isNotEmpty() }
+            }
+            val extracted = org.fossify.messages.autofill.VerificationCodeExtractor.extractCode(body)
+            synchronized(otpCache) {
+                otpCache.put(body, extracted ?: NO_OTP_SENTINEL)
+            }
+            return extracted
+        }
     }
 
     init {
@@ -390,7 +405,7 @@ class ThreadAdapter(
             }
 
             if (message.isReceivedMessage()) {
-                setupReceivedMessageView(messageBinding = this, message = message)
+                setupReceivedMessageView(holder = holder, messageBinding = this, message = message)
             } else {
                 setupSentMessageView(messageBinding = this, message = message)
             }
@@ -551,7 +566,11 @@ class ThreadAdapter(
         }
     }
 
-    private fun setupReceivedMessageView(messageBinding: ItemMessageBinding, message: Message) {
+    private fun setupReceivedMessageView(
+        holder: ViewHolder,
+        messageBinding: ItemMessageBinding,
+        message: Message,
+    ) {
         messageBinding.apply {
             with(ConstraintSet()) {
                 clone(threadMessageHolder)
@@ -571,11 +590,56 @@ class ThreadAdapter(
                 setTextColor(ContextCompat.getColor(activity, R.color.miui_primary_text))
                 setLinkTextColor(activity.getProperPrimaryColor())
             }
+
+            val otpCode = extractOtpCached(message.body)
+            if (!otpCode.isNullOrBlank()) {
+                val isDark = (activity.resources.configuration.uiMode and
+                    android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+                    android.content.res.Configuration.UI_MODE_NIGHT_YES
+                val accentColor = Color.parseColor(if (isDark) "#7BA3FF" else "#2B5CE6")
+                val density = resources.displayMetrics.density
+                threadMessageCopyOtp.apply {
+                    text = "📋 复制验证码 $otpCode"
+                    setTextColor(accentColor)
+                    background = android.graphics.drawable.GradientDrawable().apply {
+                        shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                        cornerRadius = 16f * density
+                        if (isDark) {
+                            setColor(Color.argb(38, 123, 163, 255))
+                            setStroke((1f * density).toInt().coerceAtLeast(1), Color.argb(110, 123, 163, 255))
+                        } else {
+                            setColor(Color.argb(26, 43, 92, 230))
+                            setStroke((1f * density).toInt().coerceAtLeast(1), Color.argb(90, 43, 92, 230))
+                        }
+                    }
+                    setOnClickListener {
+                        if (actModeCallback.isSelectable) {
+                            holder.viewClicked(message)
+                        } else {
+                            val clipboard = activity.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                            clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("VerificationCode", otpCode))
+                            android.widget.Toast.makeText(activity, "验证码 $otpCode 已复制", android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    setOnLongClickListener {
+                        onMessageLongPressed(threadMessageBody, holder, message)
+                        true
+                    }
+                    beVisible()
+                }
+            } else {
+                threadMessageCopyOtp.beGone()
+                threadMessageCopyOtp.setOnClickListener(null)
+                threadMessageCopyOtp.setOnLongClickListener(null)
+            }
         }
     }
 
     private fun setupSentMessageView(messageBinding: ItemMessageBinding, message: Message) {
         messageBinding.apply {
+            threadMessageCopyOtp.beGone()
+            threadMessageCopyOtp.setOnClickListener(null)
+            threadMessageCopyOtp.setOnLongClickListener(null)
             with(ConstraintSet()) {
                 clone(threadMessageHolder)
                 setHorizontalBias(threadMessageWrapper.id, 1.0f)

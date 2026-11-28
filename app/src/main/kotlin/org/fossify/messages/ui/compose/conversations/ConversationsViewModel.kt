@@ -193,6 +193,32 @@ class ConversationsViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
+    fun markAllRead(onDone: (Int) -> Unit = {}) {
+        val unreadThreads = _uiState.value.conversations.filter { !it.read }.map { it.threadId }
+        if (unreadThreads.isEmpty()) {
+            onDone(0)
+            return
+        }
+        _uiState.value = _uiState.value.copy(
+            conversations = _uiState.value.conversations.map {
+                if (!it.read) it.copy(read = true, unreadCount = 0) else it
+            }
+        )
+        viewModelScope.launch {
+            val context = getApplication<Application>()
+            withContext(Dispatchers.IO) {
+                for (threadId in unreadThreads) {
+                    runCatching {
+                        context.markThreadMessagesRead(threadId)
+                        context.notificationManager.cancel(threadId.hashCode())
+                    }
+                }
+                org.fossify.messages.helpers.refreshConversations()
+            }
+            onDone(unreadThreads.size)
+        }
+    }
+
     private fun storeFreshProviderThreads(
         context: android.content.Context,
         threads: Collection<Conversation>,

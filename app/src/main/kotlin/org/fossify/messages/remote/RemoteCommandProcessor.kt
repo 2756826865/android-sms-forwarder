@@ -512,7 +512,8 @@ object RemoteCommandProcessor {
     private fun isValidTargetNumber(number: String): Boolean {
         if (number.length < 3 || number.length > 25) return false
         val clean = if (number.startsWith("+")) number.substring(1) else number
-        return clean.all { it.isDigit() || it == '-' || it == ' ' }
+        return clean.all { (it in '0'..'9') || it == '-' || it == ' ' } &&
+            clean.count { it in '0'..'9' } >= 3
     }
 
     private fun isTimeInQuietHours(hour: Int, start: Int, end: Int): Boolean {
@@ -542,7 +543,7 @@ object RemoteCommandProcessor {
         RemoteSourceType.EMAIL -> SOURCE_EMAIL
         RemoteSourceType.TELEGRAM -> SOURCE_TELEGRAM
         RemoteSourceType.WEBSOCKET -> SOURCE_WEBSOCKET
-        RemoteSourceType.MQTT -> "mqtt"
+        RemoteSourceType.MQTT -> SOURCE_MQTT
     }
 
     private fun sha256(value: String): String = MessageDigest.getInstance("SHA-256")

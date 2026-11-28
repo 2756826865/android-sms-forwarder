@@ -71,5 +71,21 @@
             android:lineSpacingExtra="3dp"
             tools:drawableEndCompat="@drawable/scheduled_message_icon"
             tools:text="Message content" />
+
+        <TextView
+            android:id="@+id/thread_message_copy_otp"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_below="@+id/thread_message_body"
+            android:layout_toEndOf="@id/thread_message_sender_photo"
+            android:layout_marginTop="4dp"
+            android:layout_marginBottom="2dp"
+            android:paddingHorizontal="12dp"
+            android:paddingVertical="5dp"
+            android:textSize="12.5sp"
+            android:textStyle="bold"
+            android:visibility="gone"
+            tools:text="📋 复制验证码 123456"
+            tools:visibility="visible" />
     </RelativeLayout>
 </androidx.constraintlayout.widget.ConstraintLayout>

@@ -87,18 +87,20 @@ object ShizukuEnhancementManager {
         }
 
         val packageName = context.packageName
+        val userId = RootEnhancementManager.currentUserId()
         val commands = listOf(
-            "默认短信角色" to "cmd role get-role-holders android.app.role.SMS",
-            "底层短信路由" to "settings get secure sms_default_application",
-            "短信写入权限" to "appops get $packageName WRITE_SMS",
-            "短信接收权限" to "appops get $packageName RECEIVE_SMS",
-            "后台运行权限" to "appops get $packageName RUN_ANY_IN_BACKGROUND",
+            "默认短信角色" to "cmd role get-role-holders --user $userId android.app.role.SMS",
+            "底层短信路由" to "settings get --user $userId secure sms_default_application",
+            "短信写入权限" to "appops get --user $userId $packageName WRITE_SMS",
+            "短信接收权限" to "appops get --user $userId $packageName RECEIVE_SMS",
+            "短信发送权限" to "appops get --user $userId $packageName SEND_SMS",
+            "后台运行权限" to "appops get --user $userId $packageName RUN_ANY_IN_BACKGROUND",
             "电池白名单" to "dumpsys deviceidle whitelist"
         )
 
         val lines = buildList {
             add("执行引擎：Shizuku (ADB Shell 环境)")
-            add("应用：$packageName")
+            add("应用：$packageName (user=$userId)")
             commands.forEach { (label, command) ->
                 val result = runFixedShizukuCommand(command, timeoutSeconds = 8)
                 val output = result?.output?.trim().orEmpty()
@@ -115,11 +117,12 @@ object ShizukuEnhancementManager {
 
     suspend fun applyShizukuFix(context: Context): RootEnhancementManager.FixResult = withContext(Dispatchers.IO) {
         val packageName = context.packageName
-        val commands = RootEnhancementManager.getStandardFixCommands(packageName)
+        val userId = RootEnhancementManager.currentUserId()
+        val commands = RootEnhancementManager.getStandardFixCommands(packageName, userId)
         val details = commands.mapIndexed { index, (label, command) ->
             val result = runFixedShizukuCommand(command, timeoutSeconds = 10)
             val verified = if (result?.exitCode == 0) {
-                runFixedShizukuCommand(RootEnhancementManager.verificationCommand(index, packageName), timeoutSeconds = 10)
+                runFixedShizukuCommand(RootEnhancementManager.verificationCommand(index, packageName, userId), timeoutSeconds = 10)
             } else null
             label to (verified?.exitCode == 0 && RootEnhancementManager.verificationMatches(index, packageName, verified.output))
         }

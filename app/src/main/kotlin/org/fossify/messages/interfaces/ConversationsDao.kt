@@ -13,21 +13,21 @@ interface ConversationsDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     fun insertOrUpdate(conversation: Conversation): Long
 
-    @Query("SELECT (SELECT body FROM messages LEFT OUTER JOIN recycle_bin_messages ON messages.id = recycle_bin_messages.id WHERE recycle_bin_messages.id IS NULL AND messages.thread_id = conversations.thread_id AND (messages.is_scheduled = 0 OR conversations.is_scheduled = 1) ORDER BY messages.date DESC, messages.id DESC LIMIT 1) as new_snippet, (SELECT messages.date FROM messages LEFT OUTER JOIN recycle_bin_messages ON messages.id = recycle_bin_messages.id WHERE recycle_bin_messages.id IS NULL AND messages.thread_id = conversations.thread_id AND (messages.is_scheduled = 0 OR conversations.is_scheduled = 1) ORDER BY messages.date DESC, messages.id DESC LIMIT 1) as new_date, * FROM conversations WHERE EXISTS (SELECT 1 FROM messages LEFT OUTER JOIN recycle_bin_messages ON messages.id = recycle_bin_messages.id WHERE recycle_bin_messages.id IS NULL AND messages.thread_id = conversations.thread_id)")
+    @Query("SELECT (SELECT body FROM messages LEFT OUTER JOIN recycle_bin_messages ON messages.id = recycle_bin_messages.id AND messages.is_mms = recycle_bin_messages.is_mms WHERE recycle_bin_messages.id IS NULL AND messages.thread_id = conversations.thread_id AND (messages.is_scheduled = 0 OR conversations.is_scheduled = 1) ORDER BY messages.date DESC, messages.id DESC LIMIT 1) as new_snippet, (SELECT messages.date FROM messages LEFT OUTER JOIN recycle_bin_messages ON messages.id = recycle_bin_messages.id AND messages.is_mms = recycle_bin_messages.is_mms WHERE recycle_bin_messages.id IS NULL AND messages.thread_id = conversations.thread_id AND (messages.is_scheduled = 0 OR conversations.is_scheduled = 1) ORDER BY messages.date DESC, messages.id DESC LIMIT 1) as new_date, * FROM conversations WHERE EXISTS (SELECT 1 FROM messages LEFT OUTER JOIN recycle_bin_messages ON messages.id = recycle_bin_messages.id AND messages.is_mms = recycle_bin_messages.is_mms WHERE recycle_bin_messages.id IS NULL AND messages.thread_id = conversations.thread_id)")
     fun getAllRegularWithLatestSnippet(): List<ConversationWithSnippetOverride>
 
     fun getAllRegular(): List<Conversation> {
         return getAllRegularWithLatestSnippet().map { it.toConversation() }
     }
 
-    @Query("SELECT (SELECT body FROM messages LEFT OUTER JOIN recycle_bin_messages ON messages.id = recycle_bin_messages.id WHERE recycle_bin_messages.id IS NOT NULL AND messages.thread_id = conversations.thread_id AND (messages.is_scheduled = 0 OR conversations.is_scheduled = 1) ORDER BY messages.date DESC, messages.id DESC LIMIT 1) as new_snippet, (SELECT messages.date FROM messages LEFT OUTER JOIN recycle_bin_messages ON messages.id = recycle_bin_messages.id WHERE recycle_bin_messages.id IS NOT NULL AND messages.thread_id = conversations.thread_id AND (messages.is_scheduled = 0 OR conversations.is_scheduled = 1) ORDER BY messages.date DESC, messages.id DESC LIMIT 1) as new_date, * FROM conversations WHERE EXISTS (SELECT 1 FROM messages LEFT OUTER JOIN recycle_bin_messages ON messages.id = recycle_bin_messages.id WHERE recycle_bin_messages.id IS NOT NULL AND messages.thread_id = conversations.thread_id)")
+    @Query("SELECT (SELECT body FROM messages LEFT OUTER JOIN recycle_bin_messages ON messages.id = recycle_bin_messages.id AND messages.is_mms = recycle_bin_messages.is_mms WHERE recycle_bin_messages.id IS NOT NULL AND messages.thread_id = conversations.thread_id AND (messages.is_scheduled = 0 OR conversations.is_scheduled = 1) ORDER BY messages.date DESC, messages.id DESC LIMIT 1) as new_snippet, (SELECT messages.date FROM messages LEFT OUTER JOIN recycle_bin_messages ON messages.id = recycle_bin_messages.id AND messages.is_mms = recycle_bin_messages.is_mms WHERE recycle_bin_messages.id IS NOT NULL AND messages.thread_id = conversations.thread_id AND (messages.is_scheduled = 0 OR conversations.is_scheduled = 1) ORDER BY messages.date DESC, messages.id DESC LIMIT 1) as new_date, * FROM conversations WHERE EXISTS (SELECT 1 FROM messages LEFT OUTER JOIN recycle_bin_messages ON messages.id = recycle_bin_messages.id AND messages.is_mms = recycle_bin_messages.is_mms WHERE recycle_bin_messages.id IS NOT NULL AND messages.thread_id = conversations.thread_id)")
     fun getAllWithMessagesInRecycleBinWithLatestSnippet(): List<ConversationWithSnippetOverride>
 
     fun getAllWithMessagesInRecycleBin(): List<Conversation> {
         return getAllWithMessagesInRecycleBinWithLatestSnippet().map { it.toConversation() }
     }
 
-    @Query("SELECT * FROM conversations WHERE thread_id IN (SELECT messages.thread_id FROM messages INNER JOIN recycle_bin_messages ON messages.id = recycle_bin_messages.id) ORDER BY date DESC LIMIT 50")
+    @Query("SELECT * FROM conversations WHERE thread_id IN (SELECT messages.thread_id FROM messages INNER JOIN recycle_bin_messages ON messages.id = recycle_bin_messages.id AND messages.is_mms = recycle_bin_messages.is_mms) ORDER BY date DESC LIMIT 50")
     fun getRecentRecycledConversations(): List<Conversation>
 
     @Query("SELECT * FROM conversations WHERE thread_id = :threadId")
@@ -54,7 +54,14 @@ interface ConversationsDao {
     @Query("SELECT * FROM conversations WHERE read = 0")
     fun getUnreadConversations(): List<Conversation>
 
-    @Query("SELECT * FROM conversations WHERE title LIKE :text ORDER BY date DESC LIMIT :limit")
+    @Query(
+        "SELECT * FROM conversations WHERE is_scheduled = 0 " +
+            "AND (title LIKE :text OR phone_number LIKE :text) " +
+            "AND EXISTS (SELECT 1 FROM messages LEFT OUTER JOIN recycle_bin_messages " +
+            "ON messages.id = recycle_bin_messages.id AND messages.is_mms = recycle_bin_messages.is_mms " +
+            "WHERE recycle_bin_messages.id IS NULL AND messages.is_scheduled = 0 AND messages.thread_id = conversations.thread_id) " +
+            "ORDER BY date DESC LIMIT :limit"
+    )
     fun getConversationsWithText(text: String, limit: Int = 50): List<Conversation>
 
     @Query("UPDATE conversations SET read = 1, unread_count = 0 WHERE thread_id = :threadId")

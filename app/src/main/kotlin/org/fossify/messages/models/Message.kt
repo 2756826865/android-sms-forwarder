@@ -4,7 +4,6 @@ import android.provider.Telephony
 import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
-import androidx.room.PrimaryKey
 import org.fossify.commons.models.SimpleContact
 import org.fossify.messages.helpers.THREAD_RECEIVED_MESSAGE
 import org.fossify.messages.helpers.THREAD_SENT_MESSAGE
@@ -12,13 +11,14 @@ import org.fossify.messages.helpers.generateStableId
 
 @Entity(
     tableName = "messages",
+    primaryKeys = ["id", "is_mms"],
     indices = [
         Index(value = ["thread_id", "date"]),
         Index(value = ["type", "date"])
     ]
 )
 data class Message(
-    @PrimaryKey val id: Long,
+    val id: Long,
     @ColumnInfo(name = "body") val body: String,
     @ColumnInfo(name = "type") val type: Int,
     @ColumnInfo(name = "status") val status: Int,
@@ -52,12 +52,14 @@ data class Message(
     }
 
     fun getSelectionKey(): Int {
-        return (id xor (id ushr Int.SIZE_BITS)).toInt()
+        val providerBit = if (isMMS) 1L else 0L
+        val key = (id shl 1) or providerBit
+        return (key xor (key ushr Int.SIZE_BITS)).toInt()
     }
 
     companion object {
         fun areItemsTheSame(old: Message, new: Message): Boolean {
-            return old.id == new.id
+            return old.id == new.id && old.isMMS == new.isMMS
         }
 
         fun areContentsTheSame(old: Message, new: Message): Boolean {

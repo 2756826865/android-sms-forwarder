@@ -600,6 +600,28 @@ class NewConversationActivity : SimpleActivity() {
         }
     }
 
+    private fun isForbiddenPrivateAttachmentUri(uri: Uri): Boolean {
+        val scheme = uri.scheme
+        if (scheme.equals("file", ignoreCase = true) || (scheme == null && uri.path?.startsWith("/") == true)) {
+            val rawPath = uri.path ?: return true
+            val canonicalPath = runCatching { java.io.File(rawPath).canonicalPath }.getOrNull() ?: return true
+            val privateDirs = listOfNotNull(
+                applicationInfo.dataDir,
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) applicationInfo.deviceProtectedDataDir else null
+            ).map { dir -> runCatching { java.io.File(dir).canonicalPath }.getOrDefault(dir) }
+            if (privateDirs.any { dir -> canonicalPath == dir || canonicalPath.startsWith("$dir${java.io.File.separator}") }) {
+                return true
+            }
+            val myUid = android.os.Process.myUid()
+            val ownedBySelf = runCatching { android.system.Os.stat(canonicalPath).st_uid == myUid }.getOrDefault(false) ||
+                runCatching { android.system.Os.lstat(rawPath).st_uid == myUid }.getOrDefault(false)
+            if (ownedBySelf) {
+                return true
+            }
+        }
+        return false
+    }
+
     private fun launchThreadActivity(
         phoneNumber: String,
         name: String,
@@ -617,14 +639,21 @@ class NewConversationActivity : SimpleActivity() {
             putExtra(OPEN_THREAD_ATTACHMENT_PICKER, openAttachmentPicker)
 
             if (intent.action == Intent.ACTION_SEND && intent.extras?.containsKey(Intent.EXTRA_STREAM) == true) {
+                @Suppress("DEPRECATION")
                 val uri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
-                putExtra(THREAD_ATTACHMENT_URI, uri?.toString())
+                if (uri != null && !isForbiddenPrivateAttachmentUri(uri)) {
+                    putExtra(THREAD_ATTACHMENT_URI, uri.toString())
+                }
             } else if (intent.action == Intent.ACTION_SEND_MULTIPLE && intent.extras?.containsKey(
                     Intent.EXTRA_STREAM
                 ) == true
             ) {
+                @Suppress("DEPRECATION")
                 val uris = intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
-                putExtra(THREAD_ATTACHMENT_URIS, uris)
+                    ?.filterNot { isForbiddenPrivateAttachmentUri(it) }
+                if (!uris.isNullOrEmpty()) {
+                    putExtra(THREAD_ATTACHMENT_URIS, ArrayList(uris))
+                }
             }
 
             startActivity(this)

@@ -1,423 +1,504 @@
-// Adapted directly from tiann/KernelSU v3.3.1 ColorPaletteScreenMiuix.kt (GPL-3.0-or-later).
 package org.fossify.messages.ui.compose.theme
 
-import android.annotation.SuppressLint
 import android.os.Build
-import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.add
-import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.captionBar
-import androidx.compose.foundation.layout.displayCutout
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.MenuOpen
-import androidx.compose.material.icons.rounded.AspectRatio
-import androidx.compose.material.icons.rounded.BlurOn
-import androidx.compose.material.icons.rounded.CallToAction
-import androidx.compose.material.icons.rounded.Colorize
-import androidx.compose.material.icons.rounded.Description
-import androidx.compose.material.icons.rounded.DesignServices
-import androidx.compose.material.icons.rounded.Pin
-import androidx.compose.material.icons.rounded.Style
-import androidx.compose.material.icons.rounded.Wallpaper
-import androidx.compose.material.icons.rounded.Message
 import androidx.compose.material.icons.rounded.BarChart
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.Message
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.WaterDrop
-import androidx.compose.material.icons.rounded.Swipe
-import androidx.compose.material.icons.rounded.ViewCarousel
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import kotlin.math.roundToInt
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.materialkolor.PaletteStyle
-import com.materialkolor.dynamiccolor.ColorSpec
-import com.materialkolor.rememberDynamicColorScheme
-import top.yukonga.miuix.kmp.basic.BasicComponent
-import top.yukonga.miuix.kmp.basic.Card
-import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.IconButton
-import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
-import top.yukonga.miuix.kmp.basic.Scaffold
-import top.yukonga.miuix.kmp.basic.Slider
-import top.yukonga.miuix.kmp.basic.SliderDefaults
-import top.yukonga.miuix.kmp.basic.TabRow
-import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TopAppBar
-import top.yukonga.miuix.kmp.blur.layerBackdrop
-import top.yukonga.miuix.kmp.preference.ArrowPreference
-import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
-import top.yukonga.miuix.kmp.preference.SwitchPreference
-import top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme
-import top.yukonga.miuix.kmp.utils.overScrollVertical
-import top.yukonga.miuix.kmp.utils.scrollEndHaptic
+import org.fossify.messages.ui.compose.diagnostics.KsuSettingsPage
+import org.fossify.messages.ui.compose.navigation.LocalGatewayBottomPadding
 
 @Composable
 fun ColorPaletteScreenMiuix(
     onBack: () -> Unit,
 ) {
-    val scrollBehavior = MiuixScrollBehavior()
+    AestheticAppearanceScreen(onBack = onBack)
+}
+
+@Composable
+internal fun AestheticAppearanceScreen(
+    onBack: () -> Unit,
+) {
     val uiState = LocalAppearance.current
     val update = LocalSetAppearance.current
-    val isDark = uiState.mode == 2 || uiState.mode == 0 && org.fossify.messages.ui.compose.theme.LocalGatewayDark.current
-    val backdrop = if (Build.VERSION.SDK_INT >= 33 && uiState.blur) top.yukonga.miuix.kmp.blur.rememberLayerBackdrop() else null
-    val barColor = colorScheme.surface
+    val isDark = LocalGatewayDark.current
+    val colors = MaterialTheme.colorScheme
+    val primary = colors.primary
+    val cardBg = colors.surface
+    val outline = colors.outlineVariant
+    val primaryText = colors.onSurface
+    val secondaryText = colors.onSurfaceVariant
 
-    Scaffold(
-        topBar = {
-            Box {
-                TopAppBar(
-                    color = barColor,
-                    title = "主题设置",
-                    navigationIcon = {
-                        IconButton(
-                            onClick = onBack
-                        ) {
-                            val layoutDirection = LocalLayoutDirection.current
-                            Icon(
-                                modifier = Modifier.graphicsLayer {
-                                    if (layoutDirection == LayoutDirection.Rtl) scaleX = -1f
-                                },
-                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                                contentDescription = null,
-                                tint = colorScheme.primary
-                            )
-                        }
-                    },
-                    scrollBehavior = scrollBehavior,
-                )
-            }
-        },
-        contentWindowInsets = WindowInsets.systemBars.add(WindowInsets.displayCutout).only(WindowInsetsSides.Horizontal)
-    ) { innerPadding ->
-
-
-        Box(modifier = if (backdrop != null) Modifier.layerBackdrop(backdrop) else Modifier) {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxHeight()
-                    .scrollEndHaptic()
-                    .overScrollVertical()
-                    .nestedScroll(scrollBehavior.nestedScrollConnection)
-                    .padding(horizontal = 12.dp),
-                contentPadding = innerPadding,
-                overscrollEffect = null,
-            ) {
-                item {
-                    Spacer(modifier = Modifier.height(32.dp))
-                    ThemePreviewCardMiuix(
-                        enableFloatingBottomBar = uiState.floating,
-                        enableFloatingBottomBarBlur = uiState.blur,
-                    )
-                    Spacer(modifier = Modifier.height(24.dp))
-
-                    val themeItems = listOf(
-                        "跟随系统",
-                        "浅色",
-                        "深色",
-                    )
-                    TabRow(
-                        tabs = themeItems,
-                        selectedTabIndex = (if (uiState.mode >= 3) uiState.mode - 3 else uiState.mode).coerceIn(0, 2),
-                        onTabSelected = { index ->
-                            update(uiState.copy(mode = index))
-                        },
-                    )
-
-                    Card(
-                        modifier = Modifier
-                            .padding(top = 12.dp)
-                            .fillMaxWidth(),
-                    ) {
-                        SwitchPreference(
-                            title = "启用 Monet 颜色",
-                            startAction = {
-                                Icon(
-                                    Icons.Rounded.Wallpaper,
-                                    modifier = Modifier.padding(end = 6.dp),
-                                    contentDescription = "启用 Monet 颜色",
-                                    tint = colorScheme.primary
-                                )
-                            },
-                            checked = uiState.dynamic,
-                            onCheckedChange = {
-                                update(uiState.copy(dynamic = it))
-                            }
-                        )
-
-                        if (!uiState.dynamic) {
-                            OverlayDropdownPreference(
-                                title = "基础配色",
-                                items = listOf("青绿", "蓝色", "紫色", "橘红"),
-                                selectedIndex = uiState.accent.coerceIn(0, 3),
-                                onSelectedIndexChange = { update(uiState.copy(accent = it)) }
-                            )
-                        }
-
-                        AnimatedVisibility(
-                            visible = uiState.dynamic
-                        ) {
-                            Column {
-                                val colorItems = listOf(
-                                    "默认",
-                                    "红色",
-                                    "粉色",
-                                    "紫色",
-                                    "深紫",
-                                    "靛青",
-                                    "蓝色",
-                                    "青色",
-                                    "青绿",
-                                    "绿色",
-                                    "黄色",
-                                    "琥珀",
-                                    "橙色",
-                                    "棕色",
-                                    "灰蓝",
-                                    "樱花",
-                                )
-                                val colorValues = listOf(0) + keyColorOptions
-                                OverlayDropdownPreference(
-                                    title = "强调色",
-                                    items = colorItems,
-                                    startAction = {
-                                        Icon(
-                                            Icons.Rounded.Colorize,
-                                            modifier = Modifier.padding(end = 6.dp),
-                                            contentDescription = "强调色",
-                                            tint = colorScheme.primary
-                                        )
-                                    },
-                                    selectedIndex = colorValues.indexOf(uiState.keyColor).takeIf { it >= 0 } ?: 0,
-                                    onSelectedIndexChange = { index ->
-                                        update(uiState.copy(keyColor = colorValues[index]))
-                                    }
-                                )
-
-                                AnimatedVisibility(
-                                    visible = uiState.keyColor != 0
-                                ) {
-                                    Column {
-                                        val styles = PaletteStyle.entries
-                                        OverlayDropdownPreference(
-                                            title = "色彩风格",
-                                            startAction = {
-                                                Icon(
-                                                    Icons.Rounded.Style,
-                                                    modifier = Modifier.padding(end = 6.dp),
-                                                    contentDescription = "色彩风格",
-                                                    tint = colorScheme.primary
-                                                )
-                                            },
-                                            items = styles.map { it.name },
-                                            selectedIndex = styles.indexOfFirst { it.name == uiState.palette }.coerceAtLeast(0),
-                                            onSelectedIndexChange = { index ->
-                                                update(uiState.copy(palette = styles[index].name))
-                                            }
-                                        )
-
-                                        val specs = ColorSpec.SpecVersion.entries
-                                        OverlayDropdownPreference(
-                                            title = "色彩标准",
-                                            startAction = {
-                                                Icon(
-                                                    Icons.Rounded.DesignServices,
-                                                    modifier = Modifier.padding(end = 6.dp),
-                                                    contentDescription = "色彩标准",
-                                                    tint = colorScheme.primary
-                                                )
-                                            },
-                                            items = specs.map { it.name },
-                                            selectedIndex = specs.indexOfFirst { it.name == (if (uiState.spec2025) ColorSpec.SpecVersion.SPEC_2025 else ColorSpec.SpecVersion.SPEC_2021).name }.coerceAtLeast(0),
-                                            onSelectedIndexChange = { index ->
-                                                update(uiState.copy(spec2025 = specs[index] == ColorSpec.SpecVersion.SPEC_2025))
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    Card(
-                        modifier = Modifier
-                            .padding(top = 12.dp)
-                            .fillMaxWidth(),
-                    ) {
-                        SwitchPreference(
-                            title = "纯黑背景",
-                            summary = "在深色模式下使用 AMOLED 纯黑背景",
-                            checked = uiState.amoled,
-                            onCheckedChange = {
-                                update(uiState.copy(amoled = it))
-                            }
-                        )
-                        SwitchPreference(
-                            title = "悬浮底栏",
-                            summary = "使用 Apple 风格的悬浮底栏",
-                            startAction = {
-                                Icon(
-                                    Icons.Rounded.CallToAction,
-                                    modifier = Modifier.padding(end = 6.dp),
-                                    contentDescription = "悬浮底栏",
-                                    tint = colorScheme.primary
-                                )
-                            },
-                            checked = uiState.floating,
-                            onCheckedChange = {
-                                update(uiState.copy(floating = it))
-                            }
-                        )
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            SwitchPreference(
-                                title = "模糊与液态玻璃",
-                                summary = "启用顶栏模糊与悬浮底栏液态玻璃效果",
-                                startAction = {
-                                    Icon(
-                                        Icons.Rounded.BlurOn,
-                                        modifier = Modifier.padding(end = 6.dp),
-                                        contentDescription = "模糊与液态玻璃",
-                                        tint = colorScheme.primary
-                                    )
-                                },
-                                checked = uiState.blur,
-                                onCheckedChange = {
-                                    update(uiState.copy(blur = it))
-                                }
-                            )
-                        }
-                    }
-                }
-                item {
-                    Spacer(
-                        Modifier.height(
-                            WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() +
-                                    WindowInsets.captionBar.asPaddingValues().calculateBottomPadding() +
-                                    12.dp
-                        )
-                    )
-                }
-            }
-        }
+    var showCustomHex by remember { mutableStateOf(false) }
+    var hexInput by remember(uiState.keyColor) {
+        mutableStateOf(
+            if (uiState.keyColor == 0) "" else "%06X".format(uiState.keyColor and 0xFFFFFF)
+        )
     }
-}
+    val parsedHex = hexInput.trim().removePrefix("#").takeIf { it.length == 6 }?.toLongOrNull(16)?.toInt()
 
-/** Static sample dashboard; uses the live application theme, never queries SMS or sends data. */
-@Composable
-private fun ThemePreviewCardMiuix(
-    enableFloatingBottomBar: Boolean,
-    enableFloatingBottomBarBlur: Boolean,
-) {
-    val colors = androidx.compose.material3.MaterialTheme.colorScheme
-    val labels = listOf("信息", "大盘", "通道", "设置")
-    val icons = listOf(Icons.Rounded.Message, Icons.Rounded.BarChart, Icons.Rounded.Extension, Icons.Rounded.Settings)
-    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-        Text("迷你大盘 · 主题实时预览", fontSize = 12.sp, color = colors.onSurfaceVariant)
-        Spacer(Modifier.height(12.dp))
-        Column(
-            Modifier.fillMaxWidth(0.72f).width(300.dp)
-                .clip(RoundedCornerShape(22.dp)).background(colors.background)
-                .border(1.dp, colors.outlineVariant, RoundedCornerShape(22.dp)).padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+    KsuSettingsPage(title = "外观与主题", onBack = onBack) { innerPadding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+            contentPadding = PaddingValues(
+                start = 16.dp,
+                end = 16.dp,
+                top = 12.dp,
+                bottom = LocalGatewayBottomPadding.current + 28.dp
+            ),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically) {
-                Text("运行大盘", fontSize = 14.sp, color = colors.onSurface)
-                Text("示例数据", fontSize = 9.sp, color = colors.onSurfaceVariant)
-            }
-            MiniDashboardCard {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("运行状态", fontSize = 11.sp, color = colors.onSurface)
-                    Text("示例正常", fontSize = 9.sp, color = colors.primary)
-                }
-                Text("短信转发设备", fontSize = 10.sp, color = colors.onSurface)
-                Text("电池白名单 · 短信权限 · 通知", fontSize = 8.sp, color = colors.onSurfaceVariant)
-            }
-            MiniDashboardCard {
-                Text("今日短信与转发", fontSize = 11.sp, color = colors.onSurface)
-                Row(Modifier.fillMaxWidth()) {
-                    val titles = listOf("收件", "成功", "队列", "失败")
-                    val values = listOf("28", "26", "2", "0")
-                    val marks = listOf("📩", "✅", "📦", "⚠️")
-                    val tints = listOf(org.fossify.messages.ui.compose.theme.GatewayBlue,
-                        org.fossify.messages.ui.compose.theme.GatewayGreen,
-                        org.fossify.messages.ui.compose.theme.GatewayBlue,
-                        org.fossify.messages.ui.compose.theme.GatewayRed)
-                    titles.indices.forEach { index ->
-                        Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Text(titles[index], fontSize = 8.sp, color = colors.onSurfaceVariant)
-                            Text(values[index], fontSize = 17.sp, color = tints[index])
-                            Text(marks[index], fontSize = 10.sp)
+            // 1. 全宽实时美学预览卡
+            item(key = "live_preview") {
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = cardBg,
+                    border = BorderStroke(1.dp, outline),
+                    shadowElevation = 1.5.dp,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "实时色彩预览",
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = primaryText
+                                )
+                                Text(
+                                    text = resolveAppearanceSummary(uiState),
+                                    fontSize = 11.5.sp,
+                                    color = secondaryText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = primary.copy(alpha = if (isDark) 0.22f else 0.12f),
+                                border = BorderStroke(1.dp, primary.copy(alpha = 0.45f))
+                            ) {
+                                Text(
+                                    text = "📡 推送通道",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = primary,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+
+                        // 模拟消息与统计条
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = colors.background,
+                            border = BorderStroke(1.dp, outline),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .clip(CircleShape)
+                                            .background(primary.copy(alpha = if (isDark) 0.22f else 0.12f)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text("💬", fontSize = 16.sp)
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "网关节点运行正常",
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = primaryText,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "主题主色与状态语义绿清晰分层",
+                                            fontSize = 11.sp,
+                                            color = secondaryText,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = primary
+                                ) {
+                                    Text(
+                                        text = "主按钮",
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        // 模拟底栏预览
+                        val previewTabs = listOf(
+                            "信息" to Icons.Rounded.Message,
+                            "大盘" to Icons.Rounded.BarChart,
+                            "通道" to Icons.Rounded.Extension,
+                            "设置" to Icons.Rounded.Settings,
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(if (uiState.floating) 24.dp else 14.dp),
+                            color = colors.background,
+                            border = BorderStroke(1.dp, outline),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                previewTabs.forEachIndexed { idx, (label, icon) ->
+                                    val active = idx == 2
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(20.dp))
+                                            .background(if (active) primary.copy(alpha = if (isDark) 0.22f else 0.13f) else Color.Transparent)
+                                            .padding(vertical = 6.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally
+                                    ) {
+                                        Icon(
+                                            imageVector = icon,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                            tint = if (active) primary else secondaryText
+                                        )
+                                        Text(
+                                            text = label,
+                                            fontSize = 10.sp,
+                                            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                            color = if (active) primary else secondaryText
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
-            MiniDashboardCard {
-                Text("最近记录", fontSize = 11.sp, color = colors.onSurface)
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("示例短信转发", fontSize = 9.sp, color = colors.onSurface)
-                    Text("已受理", fontSize = 9.sp, color = colors.primary)
+
+            // 2. 明暗模式与屏幕底色
+            item(key = "dark_mode_section") {
+                ThemeSectionCard(title = "明暗显示模式", cardBg = cardBg, outline = outline, primaryText = primaryText) {
+                    val modes = listOf(
+                        0 to "🌗 跟随系统",
+                        1 to "☀️ 浅色模式",
+                        2 to "🌙 深色模式",
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val currentMode = uiState.mode.coerceIn(0, 2)
+                        modes.forEach { (modeVal, label) ->
+                            val selected = currentMode == modeVal
+                            Surface(
+                                onClick = { update(uiState.copy(mode = modeVal)) },
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (selected) primary.copy(alpha = if (isDark) 0.22f else 0.12f) else colors.background,
+                                border = BorderStroke(1.dp, if (selected) primary else outline),
+                                modifier = Modifier.weight(1f).height(40.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize().padding(horizontal = 4.dp)) {
+                                    Text(
+                                        text = label,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (selected) primary else secondaryText,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    ThemeToggleRow(
+                        title = "OLED 纯黑深色背景",
+                        subtitle = "深色模式下将页面底色转为纯黑，更省电通透",
+                        checked = uiState.amoled,
+                        primary = primary,
+                        primaryText = primaryText,
+                        secondaryText = secondaryText,
+                        onCheckedChange = { update(uiState.copy(amoled = it)) }
+                    )
                 }
-                Text("仅预览布局，不代表真实运行状态", fontSize = 8.sp, color = colors.onSurfaceVariant)
             }
-            Row(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(if (enableFloatingBottomBar) 24.dp else 10.dp))
-                    .background(colors.surface.copy(alpha = if (enableFloatingBottomBarBlur) 0.85f else 1f))
-                    .padding(4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                labels.indices.forEach { index ->
-                    Column(Modifier.weight(1f).clip(RoundedCornerShape(18.dp))
-                        .background(if (index == 1) colors.primary.copy(alpha = 0.15f) else Color.Transparent)
-                        .padding(vertical = 5.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                        Icon(icons[index], contentDescription = null, modifier = Modifier.size(14.dp),
-                            tint = if (index == 1) colors.primary else colors.onSurface)
-                        Text(labels[index], fontSize = 8.sp,
-                            color = if (index == 1) colors.primary else colors.onSurface)
+
+            // 3. 精选美学主题色色盘
+            item(key = "color_swatches_section") {
+                ThemeSectionCard(title = "精选美学主题色", cardBg = cardBg, outline = outline, primaryText = primaryText) {
+                    AESTHETIC_THEME_PRESETS.chunked(2).forEach { rowPresets ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            rowPresets.forEach { preset ->
+                                val swatchColor = Color(preset.colorInt)
+                                val isSelected = !uiState.dynamic && uiState.keyColor == preset.colorInt
+                                Surface(
+                                    onClick = {
+                                        update(uiState.copy(keyColor = preset.colorInt, dynamic = false, accent = 0))
+                                    },
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = if (isSelected) swatchColor.copy(alpha = if (isDark) 0.22f else 0.10f) else colors.background,
+                                    border = BorderStroke(
+                                        width = if (isSelected) 1.5.dp else 1.dp,
+                                        color = if (isSelected) swatchColor else outline
+                                    ),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(26.dp)
+                                                .clip(CircleShape)
+                                                .background(swatchColor)
+                                                .border(1.dp, Color.White.copy(alpha = 0.35f), CircleShape),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            if (isSelected) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Check,
+                                                    contentDescription = null,
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(15.dp)
+                                                )
+                                            }
+                                        }
+                                        Spacer(modifier = Modifier.width(10.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = preset.name,
+                                                fontSize = 13.sp,
+                                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                                                color = primaryText,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = preset.subtitle,
+                                                fontSize = 10.5.sp,
+                                                color = secondaryText,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        ThemeToggleRow(
+                            title = "跟随系统壁纸动态取色 (Monet)",
+                            subtitle = "Android 12+ 自动提取桌面壁纸主色调",
+                            checked = uiState.dynamic,
+                            primary = primary,
+                            primaryText = primaryText,
+                            secondaryText = secondaryText,
+                            onCheckedChange = { enabled ->
+                                update(
+                                    uiState.copy(
+                                        dynamic = enabled,
+                                        keyColor = if (!enabled && uiState.keyColor == 0) DEFAULT_AESTHETIC_KEY_COLOR else uiState.keyColor
+                                    )
+                                )
+                            }
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TextButton(onClick = { showCustomHex = !showCustomHex }) {
+                            Text(
+                                text = if (showCustomHex) "收起自定义色号 ▲" else "🎨 自定义十六进制色号 ▼",
+                                fontSize = 12.sp,
+                                color = primary
+                            )
+                        }
+                        TextButton(onClick = { update(Appearance()) }) {
+                            Text("恢复默认推荐", fontSize = 12.sp, color = secondaryText)
+                        }
+                    }
+
+                    if (showCustomHex) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = hexInput,
+                                onValueChange = { hexInput = it.take(7) },
+                                label = { Text("输入 6 位色值 (如 2B5CE6)") },
+                                singleLine = true,
+                                isError = hexInput.isNotEmpty() && parsedHex == null,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedButton(
+                                enabled = parsedHex != null,
+                                onClick = {
+                                    parsedHex?.let {
+                                        update(uiState.copy(keyColor = it or 0xFF000000.toInt(), dynamic = false))
+                                    }
+                                },
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = primary)
+                            ) {
+                                Text("应用", maxLines = 1, softWrap = false)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. 界面排版风格与导航底栏
+            item(key = "layout_and_dock_section") {
+                ThemeSectionCard(title = "排版风格与底部导航栏", cardBg = cardBg, outline = outline, primaryText = primaryText) {
+                    Text(
+                        text = "设置页排版组件风格",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = secondaryText
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf(
+                            false to "✨ 圆润分组 (Miuix)",
+                            true to "🎨 现代卡片 (Material)"
+                        ).forEach { (isMaterial, label) ->
+                            val selected = uiState.material == isMaterial
+                            Surface(
+                                onClick = { update(uiState.copy(material = isMaterial)) },
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (selected) primary.copy(alpha = if (isDark) 0.22f else 0.12f) else colors.background,
+                                border = BorderStroke(1.dp, if (selected) primary else outline),
+                                modifier = Modifier.weight(1f).height(40.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize().padding(horizontal = 6.dp)) {
+                                    Text(
+                                        text = label,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (selected) primary else secondaryText,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    ThemeToggleRow(
+                        title = "悬浮胶囊导航底栏",
+                        subtitle = "底部采用轻盈圆角悬浮胶囊栏替代传统通栏",
+                        checked = uiState.floating,
+                        primary = primary,
+                        primaryText = primaryText,
+                        secondaryText = secondaryText,
+                        onCheckedChange = { update(uiState.copy(floating = it)) }
+                    )
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        ThemeToggleRow(
+                            title = "底栏实时毛玻璃效果",
+                            subtitle = "开启悬浮底栏背景模糊与液态光泽 (Android 13+)",
+                            checked = uiState.blur,
+                            primary = primary,
+                            primaryText = primaryText,
+                            secondaryText = secondaryText,
+                            onCheckedChange = { update(uiState.copy(blur = it)) }
+                        )
                     }
                 }
             }
@@ -426,11 +507,64 @@ private fun ThemePreviewCardMiuix(
 }
 
 @Composable
-private fun MiniDashboardCard(content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
-    val colors = androidx.compose.material3.MaterialTheme.colorScheme
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(colors.surface).padding(10.dp),
-        verticalArrangement = Arrangement.spacedBy(7.dp), content = content)
+private fun ThemeSectionCard(
+    title: String,
+    cardBg: Color,
+    outline: Color,
+    primaryText: Color,
+    content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = cardBg,
+        border = BorderStroke(1.dp, outline),
+        shadowElevation = 1.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = title,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                color = primaryText
+            )
+            content()
+        }
+    }
 }
 
-private val keyColorOptions = listOf(0xFFF44336.toInt(), 0xFFE91E63.toInt(), 0xFF9C27B0.toInt(), 0xFF673AB7.toInt(), 0xFF3F51B5.toInt(), 0xFF2196F3.toInt(), 0xFF00BCD4.toInt(), 0xFF009688.toInt(), 0xFF159447.toInt(), 0xFFFFEB3B.toInt(), 0xFFFFC107.toInt(), 0xFFFF9800.toInt(), 0xFF795548.toInt(), 0xFF607D8B.toInt(), 0xFFFFB7C5.toInt())
-
+@Composable
+private fun ThemeToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    primary: Color,
+    primaryText: Color,
+    secondaryText: Color,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
+            .padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(text = title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = primaryText)
+            Text(text = subtitle, fontSize = 11.5.sp, color = secondaryText)
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = primary
+            )
+        )
+    }
+}

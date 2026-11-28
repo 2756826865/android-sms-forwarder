@@ -140,7 +140,7 @@ class ScheduledMessagesActivity : SimpleActivity() {
                     text = message.body,
                     addresses = message.participants.getAddresses(),
                     subId = message.subscriptionId,
-                    attachments = emptyList(),
+                    attachments = message.attachment?.attachments.orEmpty(),
                     propagateErrors = true,
                     triggerType = org.fossify.messages.models.SmsSendTriggerType.SCHEDULED_SEND_NOW
                 )
@@ -171,7 +171,7 @@ class ScheduledMessagesActivity : SimpleActivity() {
 
     private fun removeScheduledMessage(message: Message) {
         cancelScheduleSendPendingIntent(message.id)
-        deleteScheduledMessage(message.id)
+        deleteScheduledMessage(message.id, message.isMMS)
         if (conversationsDB.getConversationWithThreadId(message.threadId)?.isScheduled == true &&
             messagesDB.getNonRecycledThreadMessages(message.threadId).isEmpty() &&
             messagesDB.getScheduledThreadMessages(message.threadId).isEmpty()

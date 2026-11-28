@@ -194,16 +194,24 @@ fun RuleCard(
                 // 目标实例徽标
                 if (rule.actions.isNotEmpty()) {
                     rule.actions.forEach { action ->
-                        val inst = availableInstances.firstOrNull { it.id == action.targetInstanceId }
+                        val inst = action.targetInstanceId.takeIf(String::isNotBlank)?.let { id ->
+                            availableInstances.firstOrNull { it.id == id }
+                        }
                         val name = when {
+                            action.targetInstanceId.isBlank() -> ChannelRegistry.getDisplayName(action.channelType)
                             inst == null -> "已删除实例"
                             !inst.enabled -> "${inst.name}（已停用）"
                             else -> inst.name
                         }
+                        val chipColor = when {
+                            action.targetInstanceId.isBlank() -> GatewayBlue
+                            inst?.enabled == true -> GatewayBlue
+                            else -> GatewayOrange
+                        }
                         val emoji = ChannelRegistry.getIconEmoji(action.channelType)
                         RuleChip(
                             label = "$emoji $name",
-                            color = if (inst?.enabled == true) GatewayBlue else GatewayOrange
+                            color = chipColor
                         )
                     }
                 } else if (rule.channels.isNotEmpty()) {
@@ -214,6 +222,11 @@ fun RuleCard(
                     }
                 } else {
                     RuleChip(label = "⚠️ 未选择通道实例", color = GatewayOrange)
+                }
+
+                // 命中即停止短路徽标
+                if (rule.stopOnMatch) {
+                    RuleChip(label = "⏹ 命中即停", color = BrandGreen)
                 }
 
                 // 模板状态

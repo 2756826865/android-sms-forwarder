@@ -21,21 +21,6 @@ import org.json.JSONObject
 
 /**
  * 企业微信官方智能机器人 WebSocket 长连接客户端。
- *
- * 协议严格以 WeCom 官方开源 SDK (aibot-node-sdk / wecom-aibot-python-sdk) 源码为唯一依据。
- * 1. 默认 WebSocket URL：wss://openws.work.weixin.qq.com
- * 2. 鉴权帧： cmd: "aibot_subscribe" headers: { "req_id": "aibot_subscribe_..." } body: { "bot_id":
- *    "...", "secret": "..." }
- * 3. 心跳帧： cmd: "ping" headers: { "req_id": "ping_..." } body: {} 间隔 30 秒，未收到 pong 计数累加，>= 2 时触发重连。
- * 4. 消息回调帧： cmd: "aibot_msg_callback" headers: { "req_id": "..." } body: { "msgid": "...",
- *    "chattype": "single" | "group", "chatid": "...", "from": { "userid": "..." }, "msgtype":
- *    "text", "text": { "content": "..." } }
- * 5. 被动回复： cmd: "aibot_respond_msg" headers: { "req_id": [回调中收到的原始 req_id] } body: { "msgtype":
- *    "stream", "stream": { "id": "...", "finish": true, "content": "..." } }
- * 6. 主动推送： cmd: "aibot_send_msg" headers: { "req_id": "aibot_send_msg_..." } body: { "chatid":
- *    "...", "msgtype": "markdown", "markdown": { "content": "..." } }
- * 7. 事件帧 (服务端踢线通知)： cmd: "aibot_event_callback" body: { "event": { "eventtype":
- *    "disconnected_event" } } 当相同 bot_id 建立新连接时触发，此时必须停止重连并标记下线。
  */
 class WeComStreamClient(
     private val botId: String,
@@ -55,6 +40,7 @@ class WeComStreamClient(
             val SUCCESS = PushResult(true, "success", "企业微信已确认接收")
         }
     }
+
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -67,6 +53,9 @@ class WeComStreamClient(
     private val isAuthenticated = AtomicBoolean(false)
     private val isKickedOff = AtomicBoolean(false)
 
+    val isStopped: Boolean
+        get() = !running.get() || isKickedOff.get()
+
     @Volatile
     private var webSocket: WebSocket? = null
 
@@ -74,12 +63,10 @@ class WeComStreamClient(
     private var heartbeatFuture: ScheduledFuture<*>? = null
     private val missedPongCount = AtomicInteger(0)
 
-    // 串行消息发送执行器，确保回复与推送按序发送，避免重叠冲突
     private val sendExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "wecom-sender-${botId.take(6)}").apply { isDaemon = true }
     }
 
-    // 等待 ACK 响应的暂存表，Key 为 req_id
     private val pendingAcks = ConcurrentHashMap<String, PendingAck>()
 
     private class PendingAck(
@@ -159,9 +146,9 @@ class WeComStreamClient(
         webSocket = http.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
                 if (!running.get() || connectionGeneration.get() != connectionToken) {
-                            return
-                        }
-                        if (!running.get() || isKickedOff.get()) {
+                    return
+                }
+                if (!running.get() || isKickedOff.get()) {
                     ws.close(1000, "Closed")
                     return
                 }
@@ -171,34 +158,34 @@ class WeComStreamClient(
 
             override fun onMessage(ws: WebSocket, text: String) {
                 if (!running.get() || connectionGeneration.get() != connectionToken) {
-                            return
-                        }
-                        if (!running.get()) return
+                    return
+                }
+                if (!running.get()) return
                 handleFrame(ws, text)
             }
 
             override fun onClosing(ws: WebSocket, code: Int, reason: String) {
-                        if (!running.get() || connectionGeneration.get() != connectionToken) {
-                            return
-                        }
-                        ws.close(1000, null)
+                if (!running.get() || connectionGeneration.get() != connectionToken) {
+                    return
+                }
+                ws.close(1000, null)
                 closeLatch.countDown()
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
-                        if (!running.get() || connectionGeneration.get() != connectionToken) {
-                            closeLatch.countDown()
-                            return
-                        }
-                        closeLatch.countDown()
+                if (!running.get() || connectionGeneration.get() != connectionToken) {
+                    closeLatch.countDown()
+                    return
+                }
+                closeLatch.countDown()
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
-                        if (!running.get() || connectionGeneration.get() != connectionToken) {
-                            closeLatch.countDown()
-                            return
-                        }
-                        Log.w(TAG, "WebSocket failure: ${t.message}")
+                if (!running.get() || connectionGeneration.get() != connectionToken) {
+                    closeLatch.countDown()
+                    return
+                }
+                Log.w(TAG, "WebSocket failure: ${t.message}")
                 closeLatch.countDown()
             }
         })
@@ -232,7 +219,6 @@ class WeComStreamClient(
         val reqId = headers.optString("req_id")
         val body = json.optJSONObject("body") ?: JSONObject()
 
-        // 1. 若此 reqId 在待 ACK 表中，则唤醒等待线程
         if (reqId.isNotBlank()) {
             val pending = pendingAcks.remove(reqId)
             if (pending != null) {
@@ -242,7 +228,6 @@ class WeComStreamClient(
         }
 
         when (cmd) {
-            // 鉴权响应 / 心跳 pong / 通用响应 (errcode 属于根节点或 body 节点)
             "", "aibot_subscribe_resp", "ping_resp" -> {
                 val errCode = if (json.has("errcode")) json.optInt("errcode") else body.optInt("errcode", 0)
                 val errMsg = if (json.has("errmsg")) json.optString("errmsg") else body.optString("errmsg")
@@ -258,7 +243,6 @@ class WeComStreamClient(
                         val err = "鉴权失败：$errMsg (code=$errCode)"
                         onStatus(err)
                         Log.e(TAG, "WeCom subscribe failed: code=$errCode msg=$errMsg")
-                        // 凭据错误则断开重连
                         ws.close(1000, "Auth failed")
                     }
                 } else if (reqId.startsWith("ping_") || cmd == "pong") {
@@ -266,17 +250,14 @@ class WeComStreamClient(
                 }
             }
 
-            // 心跳响应单独处理
             "pong" -> {
                 missedPongCount.set(0)
             }
 
-            // 消息回调
             "aibot_msg_callback" -> {
                 handleMessageCallback(headers, body, json.optLong("createtime", 0L))
             }
 
-            // 事件回调（如踢线事件）
             "aibot_event_callback" -> {
                 val event = body.optJSONObject("event") ?: JSONObject()
                 val eventType = event.optString("eventtype")
@@ -290,7 +271,6 @@ class WeComStreamClient(
             }
 
             else -> {
-                // 检查是否为带有 errcode 的响应
                 if (json.has("errcode") || body.has("errcode")) {
                     val code = if (json.has("errcode")) json.optInt("errcode") else body.optInt("errcode")
                     if (reqId.startsWith("ping_")) {
@@ -329,22 +309,26 @@ class WeComStreamClient(
         val textObj = body.optJSONObject("text") ?: JSONObject()
         val rawContent = textObj.optString("content").trim()
 
-        // 无论是否为发信指令，先记录接收日志并捕获会话 ID，方便用户快速获取 Chat ID / User ID
         val chatTarget = if (chatType == "group") "群聊 Chat ID: $chatId" else "单聊 User ID: $senderId"
         onStatus("收到消息 -> $chatTarget (内容: ${rawContent.take(20)})")
 
-        // 去掉企微群聊中自动附加的前导 @机器人昵称（含空格昵称及全角/四分之一空格）
         val cleanContent = cleanAtPrefix(rawContent)
 
         val identityKind = DingTalkWhitelistRequest.parseKind(cleanContent)
+            ?: DingTalkWhitelistRequest.parseKind(rawContent)
         if (identityKind != null) {
             onWhitelistRequest(BotWhitelistRequest(msgId.ifBlank { reqId }, identityKind, "企业微信", senderId,
                 "from.userid", chatId, "chatid", chatType == "group", chatType == "group", reqId))
             return
         }
 
-        val command = RemoteSmsCommand.parse(cleanContent, customPrefix)
-        if (command != null) {
+        val parsedCmd = RemoteSmsCommand.parse(cleanContent, customPrefix)
+            ?: RemoteSmsCommand.parse(rawContent, customPrefix)
+        val isQuery = parsedCmd == null && (
+            RemoteQueryExecutor.parseQuery(cleanContent, customPrefix) != null ||
+                RemoteQueryExecutor.parseQuery(rawContent, customPrefix) != null
+            )
+        if (parsedCmd != null || isQuery) {
             onCommand(
                 WeComRemoteCommand(
                     reqId = reqId,
@@ -353,8 +337,8 @@ class WeComStreamClient(
                     chatId = chatId,
                     senderId = senderId,
                     rawContent = cleanContent,
-                    isMentioned = chatType == "group", // 群聊中被 @ 触发长连接回调
-                    command = command,
+                    isMentioned = chatType == "group",
+                    command = parsedCmd ?: RemoteSmsCommand("", ""),
                     createdAt = createdAt,
                 )
             )
@@ -374,8 +358,8 @@ class WeComStreamClient(
                 if (!running.get() || !isAuthenticated.get()) return@scheduleWithFixedDelay
 
                 if (missedPongCount.get() >= 2) {
-                    Log.w(TAG, "WeCom missed >= 2 pongs, reconnecting...")
-                    ws.close(1000, "Heartbeat timeout")
+                    Log.w(TAG, "WeCom missed >= 2 pongs, cancelling dead socket and reconnecting...")
+                    ws.cancel()
                     return@scheduleWithFixedDelay
                 }
 
@@ -402,9 +386,6 @@ class WeComStreamClient(
         heartbeatScheduler = null
     }
 
-    /**
-     * 原路回复被动响应。 官方协议：cmd = "aibot_respond_msg"，headers = { req_id: <回调的req_id> }，body = stream 类型
-     */
     fun sendReply(callbackReqId: String, content: String): Boolean {
         if (!isAuthenticated.get()) return false
         val ws = webSocket ?: return false
@@ -453,10 +434,6 @@ class WeComStreamClient(
         }
     }
 
-    /**
-     * 主动向群聊或私聊推送消息。 官方协议：cmd = "aibot_send_msg"，headers = { req_id }，body = { chatid, msgtype:
-     * "markdown", markdown: { content } }
-     */
     fun isReady(): Boolean = running.get() && isAuthenticated.get() && webSocket != null
 
     fun push(chatId: String, content: String): PushResult {
@@ -525,6 +502,6 @@ data class WeComRemoteCommand(
     val senderId: String,
     val rawContent: String,
     val isMentioned: Boolean,
-    val command: RemoteSmsCommand,
+    val command: RemoteSmsCommand = RemoteSmsCommand("", ""),
     val createdAt: Long = 0L,
 )

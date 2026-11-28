@@ -1152,16 +1152,22 @@ class MainActivity : SimpleActivity() {
                 snippet = conversation.phoneNumber,
                 date = date,
                 threadId = conversation.threadId,
-                photoUri = conversation.photoUri
+                photoUri = conversation.photoUri,
+                phoneNumber = conversation.phoneNumber,
             )
             searchResults.add(searchResult)
         }
 
-        messages.sortedByDescending { it.id }.forEach { message ->
+        messages.sortedWith(compareByDescending<Message> { it.date }.thenByDescending { it.id }).forEach { message ->
             var recipient = message.senderName
             if (recipient.isEmpty() && message.participants.isNotEmpty()) {
                 val participantNames = message.participants.map { it.name }
                 recipient = TextUtils.join(", ", participantNames)
+            }
+            val phoneNumber = message.senderPhoneNumber.ifEmpty {
+                message.participants.firstOrNull()?.phoneNumbers?.firstOrNull()?.normalizedNumber
+                    ?: message.participants.firstOrNull()?.phoneNumbers?.firstOrNull()?.value
+                    ?: ""
             }
 
             val date = formatConversationDate(message.date)
@@ -1172,7 +1178,8 @@ class MainActivity : SimpleActivity() {
                 snippet = message.body,
                 date = date,
                 threadId = message.threadId,
-                photoUri = message.senderPhotoUri
+                photoUri = message.senderPhotoUri,
+                phoneNumber = phoneNumber,
             )
             searchResults.add(searchResult)
         }
@@ -1188,10 +1195,11 @@ class MainActivity : SimpleActivity() {
                     Intent(this, ThreadActivity::class.java).apply {
                         val result = it as SearchResult
                         putExtra(THREAD_ID, result.threadId)
-                        val yellow = YellowPageHelper.lookup(this@MainActivity, result.title, result.snippet)
+                        val numberToPass = result.phoneNumber.ifEmpty { result.title }
+                        val yellow = YellowPageHelper.lookup(this@MainActivity, numberToPass, result.snippet)
                         val titleToPass = yellow?.brand ?: result.title
                         putExtra(THREAD_TITLE, titleToPass)
-                        putExtra(THREAD_NUMBER, result.title)
+                        putExtra(THREAD_NUMBER, numberToPass)
                         putExtra(SEARCHED_MESSAGE_ID, result.messageId)
                         startActivity(this)
                     }

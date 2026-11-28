@@ -75,12 +75,13 @@ class NotificationForwardListenerService : NotificationListenerService() {
             return
         }
 
-        // 内容指纹防抖（5 秒内相同包名、标题和内容的通知只处理一次）
+        // 内容指纹防抖（5 秒内相同包名、标题和内容的通知只处理一次，且被抑制刷新不续期窗口）
         val deduplicateKey = "$packageName|${extractedSender.ifBlank { title }}|$text"
-        val previous = recentDeduplicationMap.put(deduplicateKey, now)
+        val previous = recentDeduplicationMap[deduplicateKey]
         if (previous != null && now - previous in 0 until DEDUPLICATE_WINDOW_MS) {
             return
         }
+        recentDeduplicationMap[deduplicateKey] = now
 
         val resolvedSubId = if (isSystemSmsPackage) {
             org.fossify.messages.messaging.ReceivingSubscriptionReader.resolveFromBundle(
@@ -157,10 +158,19 @@ class NotificationForwardListenerService : NotificationListenerService() {
             }
         }
 
+        val multiConfig = MultiForwardConfig(applicationContext)
         val appName = getApplicationLabel(packageName)
-        val effectiveTitle = extractedSender.ifBlank { title }
+        val rawEffectiveTitle = extractedSender.ifBlank { title }
+        val effectiveTitle = if (multiConfig.enablePrivacyMask) {
+            org.fossify.messages.forwarding.PrivacyDataMasker.mask(
+                content = rawEffectiveTitle,
+                maskVerificationCode = false,
+            )
+        } else {
+            rawEffectiveTitle
+        }
         val timeStr = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(now))
-        val forwardBody = renderNotificationTemplate(
+        val rawForwardBody = renderNotificationTemplate(
             template = config.customTemplate,
             appName = appName,
             title = effectiveTitle,
@@ -168,12 +178,34 @@ class NotificationForwardListenerService : NotificationListenerService() {
             packageName = packageName,
             time = timeStr
         ).stripInvisibleAndTrim()
-        if (forwardBody.isBlank()) return
+        if (rawForwardBody.isBlank()) return
+        val extractedCode = if (multiConfig.enablePrivacyMask && multiConfig.maskVerificationCode) {
+            org.fossify.messages.autofill.VerificationCodeExtractor.extractCode(text)
+        } else {
+            null
+        }
+        val forwardBody = if (multiConfig.enablePrivacyMask) {
+            org.fossify.messages.forwarding.PrivacyDataMasker.mask(
+                content = rawForwardBody,
+                maskVerificationCode = multiConfig.maskVerificationCode,
+                verificationCode = extractedCode,
+            )
+        } else {
+            rawForwardBody
+        }
+        val maskedSenderName = if (multiConfig.enablePrivacyMask) {
+            org.fossify.messages.forwarding.PrivacyDataMasker.mask(
+                content = appName,
+                maskVerificationCode = false,
+            )
+        } else {
+            appName
+        }
 
         // 7. 靶向分发至已启用的各通道实例（优先按 App 专属路由分流）
         dispatchToChannels(
             config = config,
-            senderName = appName,
+            senderName = maskedSenderName,
             body = forwardBody,
             receivedAt = now,
             notificationId = sbn.id,

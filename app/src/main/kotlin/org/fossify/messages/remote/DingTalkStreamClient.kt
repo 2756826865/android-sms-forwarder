@@ -102,9 +102,9 @@ class DingTalkStreamClient(
         webSocket = http.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (!running.get() || connectionGeneration.get() != connectionToken) {
-                            return
-                        }
-                        if (running.get()) {
+                    return
+                }
+                if (running.get()) {
                     backoff.onConnected()
                     onStatus("已连接 · 等待机器人消息")
                 }
@@ -112,37 +112,37 @@ class DingTalkStreamClient(
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (!running.get() || connectionGeneration.get() != connectionToken) {
-                            return
-                        }
-                        if (running.get()) {
+                    return
+                }
+                if (running.get()) {
                     handleMessage(webSocket, text)
                 }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                        if (!running.get() || connectionGeneration.get() != connectionToken) {
-                            return
-                        }
-                        webSocket.close(code, reason)
+                if (!running.get() || connectionGeneration.get() != connectionToken) {
+                    return
+                }
+                webSocket.close(code, reason)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                        if (!running.get() || connectionGeneration.get() != connectionToken) {
-                            latch.countDown()
-                            return
-                        }
-                        if (running.get()) {
+                if (!running.get() || connectionGeneration.get() != connectionToken) {
+                    latch.countDown()
+                    return
+                }
+                if (running.get()) {
                     onStatus("连接已断开：$reason")
                 }
                 latch.countDown()
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                        if (!running.get() || connectionGeneration.get() != connectionToken) {
-                            latch.countDown()
-                            return
-                        }
-                        if (running.get()) {
+                if (!running.get() || connectionGeneration.get() != connectionToken) {
+                    latch.countDown()
+                    return
+                }
+                if (running.get()) {
                     val msg = t.message ?: t.javaClass.simpleName
                     val tip = if (msg.contains("connection abort", ignoreCase = true)) {
                         "连接被服务端终止 · 请检查钉钉开放平台后台【消息接收模式】是否已选为【Stream模式】"
@@ -169,14 +169,19 @@ class DingTalkStreamClient(
                         .put("type", "CALLBACK"),
                 ),
             )
-            .put("ua", "android-sms-forwarder/1.0.4")
+            .put("ua", "android-sms-forwarder/1.2.7")
         val request = Request.Builder()
             .url(OPEN_CONNECTION_URL)
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
             .build()
-        http.newCall(request).execute().use { response ->
+        val boundedClient = http.newBuilder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS)
+            .build()
+        boundedClient.newCall(request).execute().use { response ->
             val body = response.body?.string().orEmpty()
             check(response.isSuccessful && body.isNotBlank()) {
                 "注册连接失败 HTTP ${response.code}: $body"
@@ -195,8 +200,6 @@ class DingTalkStreamClient(
 
         when {
             type == "SYSTEM" && topic == "ping" -> {
-                // 官方 SDK 的行为是原样回放完整 ping data，不能只保留 opaque，
-                // 否则服务端新增心跳字段时会把兼容客户端判为失活。
                 val pingData = runCatching {
                     JSONObject(envelope.optString("data"))
                 }.getOrDefault(JSONObject())
@@ -230,8 +233,6 @@ class DingTalkStreamClient(
                 val identityKind = DingTalkWhitelistRequest.parseKind(cleanContent)
                     ?: DingTalkWhitelistRequest.parseKind(content)
                 if (identityKind != null) {
-                    // ACK before the HTTP reply; an unlisted user's ID request must not reach the
-                    // SMS path.
                     reply(webSocket, messageId, JSONObject().put("response", JSONObject.NULL))
                     onWhitelistRequest(
                         DingTalkWhitelistRequest(
@@ -248,14 +249,23 @@ class DingTalkStreamClient(
                     return
                 }
 
-                RemoteSmsCommand.parse(cleanContent, customPrefix)?.let { command ->
+                // ACK stream frame promptly so HTTP query/receipt reply never triggers DingTalk callback timeout
+                reply(webSocket, messageId, JSONObject().put("response", JSONObject.NULL))
+
+                val parsedCmd = RemoteSmsCommand.parse(cleanContent, customPrefix)
+                    ?: RemoteSmsCommand.parse(content, customPrefix)
+                val isQuery = parsedCmd == null && (
+                    RemoteQueryExecutor.parseQuery(cleanContent, customPrefix) != null ||
+                        RemoteQueryExecutor.parseQuery(content, customPrefix) != null
+                    )
+                if (parsedCmd != null || isQuery) {
                     if (commandMessageId.isBlank()) {
                         onStatus("忽略缺少 messageId 的钉钉远程指令")
                     } else {
                         onCommand(
                             DingTalkRemoteCommand(
                                 messageId = commandMessageId,
-                                command = command,
+                                command = parsedCmd ?: RemoteSmsCommand("", ""),
                                 rawContent = cleanContent,
                                 senderId = senderId,
                                 senderNick = senderNick,
@@ -268,7 +278,6 @@ class DingTalkStreamClient(
                         )
                     }
                 }
-                reply(webSocket, messageId, JSONObject().put("response", JSONObject.NULL))
             }
         }
     }
@@ -306,16 +315,17 @@ class DingTalkStreamClient(
             .build()
         return runCatching {
             http.newBuilder()
+                .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(15, TimeUnit.SECONDS)
                 .callTimeout(20, TimeUnit.SECONDS)
                 .followRedirects(false)
                 .followSslRedirects(false)
                 .build().newCall(request).execute().use { response ->
-                val body = response.body?.string().orEmpty()
-                response.isSuccessful && runCatching {
-                    JSONObject(body).optInt("errcode", -1) == 0
-                }.getOrDefault(false)
-            }
+                    val body = response.body?.string().orEmpty()
+                    response.isSuccessful && runCatching {
+                        JSONObject(body).optInt("errcode", -1) == 0
+                    }.getOrDefault(false)
+                }
         }.onFailure { Log.e(TAG, "DingTalk reply failed", it) }.getOrDefault(false)
     }
 
@@ -329,7 +339,7 @@ class DingTalkStreamClient(
 
 data class DingTalkRemoteCommand(
     val messageId: String,
-    val command: RemoteSmsCommand,
+    val command: RemoteSmsCommand = RemoteSmsCommand("", ""),
     val rawContent: String = "",
     val senderId: String = "",
     val senderNick: String = "",

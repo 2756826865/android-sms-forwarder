@@ -138,9 +138,14 @@ object KeepNumberScheduler {
     }
 
     /**
-     * Atomically claims due rules by advancing their `nextDueAtMs` to `nowMs + intervalDays` BEFORE any SMS is sent.
+     * Atomically claims due rules by advancing their `nextDueAtMs` to `nowMs + intervalDays` BEFORE any SMS is sent,
+     * gated by [canClaim] so unready SIMs do not prematurely skip an entire billing cycle.
      */
-    internal fun claimDueRules(prefs: SharedPreferences, nowMs: Long): List<KeepNumberRule> = synchronized(this) {
+    internal fun claimDueRules(
+        prefs: SharedPreferences,
+        nowMs: Long,
+        canClaim: (KeepNumberRule) -> Boolean = { true },
+    ): List<KeepNumberRule> = synchronized(this) {
         val all = decodeRules(prefs)
         if (all.isEmpty()) return emptyList()
         var dirty = false
@@ -161,7 +166,8 @@ object KeepNumberScheduler {
             }
             if (rule.enabled && rule.targetNumber.isNotBlank() && rule.content.isNotBlank() &&
                 rule.nextDueAtMs in 1..nowMs &&
-                (rule.lastSentAtMs <= 0L || nowMs - rule.lastSentAtMs >= TimeUnit.HOURS.toMillis(20))
+                (rule.lastSentAtMs <= 0L || nowMs - rule.lastSentAtMs >= TimeUnit.HOURS.toMillis(20)) &&
+                canClaim(rule)
             ) {
                 val advanced = rule.copy(
                     lastSentAtMs = nowMs,
@@ -182,9 +188,6 @@ object KeepNumberScheduler {
     fun executeDueRules(context: Context, nowMs: Long = System.currentTimeMillis()) {
         val appContext = context.applicationContext
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val due = claimDueRules(prefs, nowMs)
-        if (due.isEmpty()) return
-
         val multiCfg = MultiForwardConfig(appContext)
         val ownNumbers = runCatching {
             buildSet {
@@ -194,10 +197,15 @@ object KeepNumberScheduler {
             }
         }.getOrDefault(emptySet())
 
-        for (rule in due) {
+        val resolvedSubIds = LinkedHashMap<String, Int>()
+        val pendingNotices = mutableListOf<String>()
+
+        val due = claimDueRules(prefs, nowMs) { rule ->
             if (SmsDirectBillingPolicy.isSelfNumber(rule.targetNumber, ownNumbers)) {
-                pushReceiptNotice(appContext, "⚠️ 保号任务已拦截（目标为本机号码）：${rule.name} -> ${rule.targetNumber}")
-                continue
+                if (shouldEmitThrottleNotice(prefs, "self_${rule.id}", nowMs)) {
+                    pendingNotices += "⚠️ 保号任务已拦截（目标为本机号码）：${rule.name} -> ${rule.targetNumber}"
+                }
+                return@claimDueRules false
             }
             val simRes = SubscriptionResolver.resolve(
                 appContext,
@@ -207,15 +215,31 @@ object KeepNumberScheduler {
                 )
             )
             if (!simRes.isSuccessful || simRes.resolvedSubscriptionId < 0) {
-                pushReceiptNotice(appContext, "⚠️ 保号任务发送失败（SIM${rule.simSlotIndex + 1} 未就绪）：${rule.name}")
-                continue
+                if (shouldEmitThrottleNotice(prefs, "sim_${rule.id}", nowMs)) {
+                    pendingNotices += "⚠️ 保号任务暂缓执行（SIM${rule.simSlotIndex + 1} 未就绪，将在卡就绪后自动补发）：${rule.name}"
+                }
+                return@claimDueRules false
             }
+            resolvedSubIds[rule.id] = simRes.resolvedSubscriptionId
+            true
+        }
+
+        pendingNotices.forEach { pushReceiptNotice(appContext, it) }
+        if (due.isEmpty()) return
+
+        for (rule in due) {
+            val subId = resolvedSubIds[rule.id] ?: continue
             runCatching {
-                org.fossify.messages.forwarding.SmsDirectSendGuard.recordOutboundContent(rule.content, "keep-number")
+                org.fossify.messages.forwarding.SmsDirectSendGuard.recordOutboundContent(
+                    renderedContent = rule.content,
+                    source = "keep-number",
+                    nowMs = nowMs,
+                    context = appContext,
+                )
                 MessagingUtils(appContext).sendSmsMessage(
                     text = rule.content,
                     addresses = setOf(rule.targetNumber),
-                    subId = simRes.resolvedSubscriptionId,
+                    subId = subId,
                     requireDeliveryReport = appContext.config.enableDeliveryReports,
                 )
                 val nextStr = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date(rule.nextDueAtMs))
@@ -227,6 +251,16 @@ object KeepNumberScheduler {
                 pushReceiptNotice(appContext, "❌ 保号任务发送异常（${rule.name}）：${err.javaClass.simpleName}")
             }
         }
+    }
+
+    private fun shouldEmitThrottleNotice(prefs: SharedPreferences, keySuffix: String, nowMs: Long): Boolean {
+        val prefKey = "notice_ts_$keySuffix"
+        val last = prefs.getLong(prefKey, 0L)
+        if (last > 0L && nowMs - last in 0 until TimeUnit.HOURS.toMillis(20)) {
+            return false
+        }
+        prefs.edit().putLong(prefKey, nowMs).apply()
+        return true
     }
 
     private fun pushReceiptNotice(context: Context, message: String) {

@@ -45,7 +45,9 @@
         <package android:name="org.fossify.contacts" />
     </queries>
 
-    <uses-feature android:name="android.hardware.telephony" />
+    <uses-feature
+        android:name="android.hardware.telephony"
+        android:required="false" />
 
     <application
         android:name=".App"
@@ -98,7 +100,7 @@
         <activity
             android:name=".activities.MainActivity"
             android:configChanges="orientation"
-            android:exported="true" />
+            android:exported="false" />
 
         <activity
             android:name=".activities.RecycleBinConversationsActivity"

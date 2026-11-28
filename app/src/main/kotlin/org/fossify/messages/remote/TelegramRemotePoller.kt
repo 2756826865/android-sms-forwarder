@@ -31,6 +31,7 @@ class TelegramRemotePoller(
     private var workerThread: Thread? = null
     @Volatile
     private var botUsername: String? = null
+    private var lastGetMeAttemptAt = 0L
     private val whitelistReplies = BotWhitelistReplyLimiter()
     private var lastUpdateId = 0L
     private val offsetPrefs = context.getSharedPreferences(PREFS_OFFSET, Context.MODE_PRIVATE)
@@ -51,9 +52,9 @@ class TelegramRemotePoller(
                     onStatus(err)
                     sourceInstanceId?.takeIf { isCurrent() }
                         ?.let { id ->
-                        RemoteSourceRepository.getInstance(context)
-                            .updateConnectionState(id, RemoteSourceConnectionState.ERROR, errorMessage = err)
-                    }
+                            RemoteSourceRepository.getInstance(context)
+                                .updateConnectionState(id, RemoteSourceConnectionState.ERROR, errorMessage = err)
+                        }
                     try {
                         networkWakeup.await(5_000)
                     } catch (_: InterruptedException) {
@@ -87,57 +88,69 @@ class TelegramRemotePoller(
 
     private var webhookChecked = false
 
-    private fun checkWebhookConflict(baseUrl: String, token: String, instanceId: String): Boolean {
-        if (webhookChecked) return true
-        try {
-            val url = "$baseUrl/bot$token/getWebhookInfo"
-            val request = Request.Builder().url(url).build()
-            http.newCall(request).execute().use { response ->
-                val body = response.body?.string().orEmpty()
-                if (response.isSuccessful && body.isNotBlank()) {
-                    val json = JSONObject(body)
-                    val result = json.optJSONObject("result")
-                    val currentWebhookUrl = result?.optString("url").orEmpty()
-                    if (currentWebhookUrl.isNotBlank()) {
-                        Log.w(TAG, "Telegram Bot has existing webhook configured. Long polling conflicts with active webhook.")
-                        val tip = "检测到已配置外部 Webhook，Telegram 不允许同时长轮询，请先在 Telegram 解除 Webhook"
-                        onStatus(tip)
-                        if (instanceId.isNotBlank()) {
-                            RemoteSourceRepository.getInstance(context)
-                                .updateConnectionState(instanceId, RemoteSourceConnectionState.ERROR, errorMessage = tip)
-                        }
-                        return false
+    private fun ensureBotUsernameResolved(baseUrl: String, token: String) {
+        if (!botUsername.isNullOrBlank()) return
+        val now = System.currentTimeMillis()
+        if (now - lastGetMeAttemptAt < 30_000L) return
+        lastGetMeAttemptAt = now
+        runCatching {
+            val meRequest = Request.Builder().url("$baseUrl/bot$token/getMe").build()
+            http.newCall(meRequest).execute().use { meResp ->
+                val meBody = meResp.body?.string().orEmpty()
+                if (meResp.isSuccessful && meBody.isNotBlank()) {
+                    val username = JSONObject(meBody).optJSONObject("result")
+                        ?.optString("username")
+                        ?.trim()
+                        ?.removePrefix("@")
+                        .orEmpty()
+                    if (username.isNotBlank()) {
+                        botUsername = username
                     }
                 }
             }
-            runCatching {
-                val meRequest = Request.Builder().url("$baseUrl/bot$token/getMe").build()
-                http.newCall(meRequest).execute().use { meResp ->
-                    val meBody = meResp.body?.string().orEmpty()
-                    if (meResp.isSuccessful && meBody.isNotBlank()) {
-                        val username = JSONObject(meBody).optJSONObject("result")
-                            ?.optString("username")
-                            ?.trim()
-                            ?.removePrefix("@")
-                            .orEmpty()
-                        if (username.isNotBlank()) {
-                            botUsername = username
-                        }
-                    }
-                }
-            }
-            webhookChecked = true
-            return true
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to check webhook info: ${e.message}")
-            return true
+        }.onFailure {
+            Log.w(TAG, "Failed to resolve Telegram bot username via getMe: ${it.message}")
         }
     }
 
+    private fun checkWebhookConflict(baseUrl: String, token: String, instanceId: String): Boolean {
+        if (!webhookChecked) {
+            try {
+                val url = "$baseUrl/bot$token/getWebhookInfo"
+                val request = Request.Builder().url(url).build()
+                http.newCall(request).execute().use { response ->
+                    val body = response.body?.string().orEmpty()
+                    if (response.isSuccessful && body.isNotBlank()) {
+                        val json = JSONObject(body)
+                        if (json.optBoolean("ok", false)) {
+                            val result = json.optJSONObject("result")
+                            val currentWebhookUrl = result?.optString("url").orEmpty()
+                            if (currentWebhookUrl.isNotBlank()) {
+                                Log.w(TAG, "Telegram Bot has existing webhook configured. Long polling conflicts with active webhook.")
+                                val tip = "检测到已配置外部 Webhook，Telegram 不允许同时长轮询，请先在 Telegram 解除 Webhook"
+                                onStatus(tip)
+                                if (instanceId.isNotBlank()) {
+                                    RemoteSourceRepository.getInstance(context)
+                                        .updateConnectionState(instanceId, RemoteSourceConnectionState.ERROR, errorMessage = tip)
+                                }
+                                return false
+                            }
+                            webhookChecked = true
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to check webhook info: ${e.message}")
+            }
+        }
+        ensureBotUsernameResolved(baseUrl, token)
+        return true
+    }
+
     enum class UpdateProcessResult {
-        CONSUMED,              // 成功解析为指令并派发入队
-        IGNORED_PERMANENTLY,    // 确定性永久忽略（非消息类update、空文本、非指令普通文本、重复抑制、白名单拒绝）
-        RETRYABLE_FAILURE      // 临时处理异常（内部错误/系统异常），不推进 offset，以便后续轮询重试
+        CONSUMED,
+        IGNORED_PERMANENTLY,
+        RETRYABLE_FAILURE
     }
 
     private fun pollUpdates() {
@@ -196,7 +209,6 @@ class TelegramRemotePoller(
                 return
             }
 
-            // 标记连接在线就绪
             if (isCurrent())
                 repo.updateConnectionState(instance.id, RemoteSourceConnectionState.READY)
 
@@ -211,18 +223,31 @@ class TelegramRemotePoller(
                     offsetPrefs.edit().putLong(offsetKey(), lastUpdateId).apply()
                 } else if (processResult == UpdateProcessResult.RETRYABLE_FAILURE) {
                     Log.w(TAG, "Update $updateId encountered retryable failure; offset remaining at $lastUpdateId")
-                    // 必须停止处理本批后续 update。否则后续成功消息会把 offset 推过当前失败消息，
-                    // 导致所谓“不推进 offset”实际上仍然永久丢失该指令。
                     break
                 }
             }
         }
     }
 
+    /**
+     * Computes the end index of the leading mention + command token prefix so `@mention` inside the SMS body
+     * (e.g. `/发信 13800138000 请联系 @someone`) is NEVER misclassified as a bot mention.
+     */
+    private fun computeCommandPrefixEnd(text: String): Int {
+        var idx = 0
+        val n = text.length
+        while (idx < n && text[idx].isWhitespace()) idx++
+        while (idx < n && text[idx] == '@') {
+            while (idx < n && !text[idx].isWhitespace()) idx++
+            while (idx < n && text[idx].isWhitespace()) idx++
+        }
+        while (idx < n && !text[idx].isWhitespace()) idx++
+        return idx.coerceIn(0, n)
+    }
+
     private fun processUpdate(update: JSONObject, baseUrl: String, token: String, activeInstanceId: String): UpdateProcessResult {
         val message = update.optJSONObject("message") ?: update.optJSONObject("channel_post")
         if (message == null) {
-            // 非消息类 update (如 edited_message、inline_query 等)，永久忽略以推进 offset
             return UpdateProcessResult.IGNORED_PERMANENTLY
         }
         val text = message.optString("text").trim()
@@ -237,17 +262,23 @@ class TelegramRemotePoller(
         val messageId = message.optLong("message_id", 0L).toString()
         val username = from?.optString("username").orEmpty()
         val entities = message.optJSONArray("entities")
+        if (botUsername.isNullOrBlank()) {
+            ensureBotUsernameResolved(baseUrl, token)
+        }
         val expectedBot = botUsername
+        val prefixEnd = computeCommandPrefixEnd(text)
+        val prefixSlice = text.substring(0, prefixEnd)
+
         val hasEntityMention = (0 until (entities?.length() ?: 0)).any { idx ->
             val ent = entities?.optJSONObject(idx) ?: return@any false
             val entType = ent.optString("type")
             val offset = ent.optInt("offset", -1)
             val len = ent.optInt("length", 0)
-            val slice = if (offset >= 0 && len > 0 && offset + len <= text.length) {
-                text.substring(offset, offset + len)
-            } else {
-                ""
+            // Only accept mentions located within the leading command/mention header, NEVER inside the SMS body!
+            if (offset < 0 || len <= 0 || offset >= prefixEnd || offset + len > text.length) {
+                return@any false
             }
+            val slice = text.substring(offset, offset + len)
             when (entType) {
                 "mention" -> {
                     val mentionedName = slice.removePrefix("@")
@@ -270,10 +301,11 @@ class TelegramRemotePoller(
             }
         }
         val hasTextMention = if (!expectedBot.isNullOrBlank()) {
-            Regex("(?<!\\S)@${Regex.escape(expectedBot)}(?![A-Za-z0-9_])", RegexOption.IGNORE_CASE)
-                .containsMatchIn(text)
+            Regex("(?:^|\\s|/)@${Regex.escape(expectedBot)}(?![A-Za-z0-9_])", RegexOption.IGNORE_CASE)
+                .containsMatchIn(prefixSlice) ||
+                Regex("@${Regex.escape(expectedBot)}$", RegexOption.IGNORE_CASE).containsMatchIn(prefixSlice)
         } else {
-            TG_MENTION_REGEX.containsMatchIn(text)
+            TG_MENTION_REGEX.containsMatchIn(prefixSlice)
         }
         val isMentioned = hasEntityMention || hasTextMention
 
@@ -298,13 +330,15 @@ class TelegramRemotePoller(
 
         val msgDateSec = message.optLong("date", 0L)
         val messageReceivedAt = if (msgDateSec > 0L) msgDateSec * 1000L else System.currentTimeMillis()
+        val groupId = if (chatId != senderId) chatId else ""
+        val sourceMsgKey = "tg-$chatId-$messageId"
         val envelope = RemoteCommandEnvelope(
             sourceType = RemoteSourceType.TELEGRAM,
             sourceInstanceId = activeInstanceId,
-            sourceMessageKey = "tg-$chatId-$messageId",
+            sourceMessageKey = sourceMsgKey,
             senderId = senderId.ifBlank { chatId },
             senderName = username,
-            groupId = if (chatId != senderId) chatId else "",
+            groupId = groupId,
             rawContent = text,
             isMentioned = isMentioned,
             receivedAt = messageReceivedAt,
@@ -321,8 +355,12 @@ class TelegramRemotePoller(
         return try {
             when (val result = RemoteCommandProcessor.process(context, envelope)) {
                 is RemoteProcessResult.Success -> {
-                    config.appendTelegramRemoteLog("收到指令并加入队列 -> ${result.target} (Chat: $chatId)")
-                    sendReply(context, chatId, "已接收发信指令 -> ${result.target}", activeInstanceId)
+                    if (result.commandId == "query") {
+                        config.appendTelegramRemoteLog("已执行远程状态查询指令 (Chat: $chatId)")
+                    } else {
+                        config.appendTelegramRemoteLog("收到指令并加入队列 -> ${result.target} (Chat: $chatId)")
+                        sendReply(context, chatId, "已接收发信指令 -> ${result.target}", activeInstanceId)
+                    }
                     UpdateProcessResult.CONSUMED
                 }
                 is RemoteProcessResult.Duplicate -> {
@@ -330,12 +368,21 @@ class TelegramRemotePoller(
                     UpdateProcessResult.IGNORED_PERMANENTLY
                 }
                 is RemoteProcessResult.Rejected -> {
-                    config.appendTelegramRemoteLog("指令被拒绝：${result.detail.ifBlank { result.reason }} (Chat: $chatId)")
-                    sendReply(context, chatId, "指令已被拒绝：${result.detail.ifBlank { result.reason }}", activeInstanceId)
+                    val reasonText = result.detail.ifBlank { result.reason }
+                    config.appendTelegramRemoteLog("指令被拒绝：$reasonText (Chat: $chatId)")
+                    if (whitelistReplies.claimRejection(
+                            sourceId = activeInstanceId,
+                            messageId = sourceMsgKey,
+                            groupId = groupId,
+                            userId = senderId.ifBlank { chatId },
+                            replyTarget = chatId,
+                        )
+                    ) {
+                        sendReply(context, chatId, "指令已被拒绝：$reasonText", activeInstanceId)
+                    }
                     UpdateProcessResult.IGNORED_PERMANENTLY
                 }
                 is RemoteProcessResult.Ignored -> {
-                    // 非指令普通文本消息，正常永久忽略
                     UpdateProcessResult.IGNORED_PERMANENTLY
                 }
             }
@@ -348,7 +395,7 @@ class TelegramRemotePoller(
     companion object {
         private const val TAG = "TelegramRemotePoller"
         private const val PREFS_OFFSET = "tg_remote_offset"
-        private val TG_MENTION_REGEX = Regex("(?<!\\S)@[A-Za-z0-9_]{3,}")
+        private val TG_MENTION_REGEX = Regex("@[A-Za-z0-9_]{3,}")
         private val replyClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
                 .connectTimeout(10, TimeUnit.SECONDS)
@@ -361,7 +408,6 @@ class TelegramRemotePoller(
                 if (it.startsWith("http://") || it.startsWith("https://")) it else "https://$it"
             } ?: "https://api.telegram.org"
 
-        /** 发送 Telegram 回复，返回真实的 HTTP 执行结果（同步执行，必须在后台线程/Worker中调用） */
         fun sendReply(context: Context, chatId: String, text: String, sourceInstanceId: String): Boolean {
             if (chatId.isBlank() || text.isBlank() || sourceInstanceId.isBlank()) return false
             val repo = RemoteSourceRepository.getInstance(context)

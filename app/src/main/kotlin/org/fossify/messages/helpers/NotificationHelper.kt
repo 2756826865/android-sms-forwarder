@@ -77,7 +77,7 @@ class NotificationHelper(
                 context,
                 notificationId,
                 contentIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
         val markAsReadIntent = Intent(context, MarkAsReadReceiver::class.java).apply {
@@ -89,7 +89,7 @@ class NotificationHelper(
                 context,
                 notificationId,
                 markAsReadIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
         val deleteSmsIntent = Intent(context, DeleteSmsReceiver::class.java).apply {
@@ -101,7 +101,7 @@ class NotificationHelper(
                 context,
                 notificationId,
                 deleteSmsIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
         var replyAction: NotificationCompat.Action? = null
@@ -224,7 +224,8 @@ class NotificationHelper(
                     ?: context.shortcutHelper.createOrUpdateShortcut(threadId)
                 builder.setShortcutInfo(shortcut)
                 val posted = synchronized(SmsNotificationReadGuard.lock(threadId)) {
-                    val message = context.messagesDB.getMessageWithId(messageId)
+                    val message = context.messagesDB.getMessageWithKey(messageId, false)
+                        ?: context.messagesDB.getMessageWithId(messageId)
                     val candidate = SmsNotificationStamp(threadId, messageId, message?.date?.toLong() ?: -1L)
                     val active = notificationManager.activeNotifications
                         .firstOrNull { it.id == notificationId }?.notification?.extras
@@ -274,7 +275,7 @@ class NotificationHelper(
             context,
             notificationId,
             intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         val summaryText =

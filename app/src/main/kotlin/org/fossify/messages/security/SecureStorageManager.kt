@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import org.fossify.messages.security.audit.SecurityAuditEventType
 import org.fossify.messages.security.audit.SecurityAuditManager
+import org.fossify.messages.security.crypto.CredentialHealth
 import org.fossify.messages.security.crypto.KeyStoreHelper
 
 /**
@@ -26,10 +27,35 @@ class DefaultSecureStorageManager(private val context: Context) : SecureStorageM
         context.getSharedPreferences(VAULT_PREFS_NAME, Context.MODE_PRIVATE)
     }
 
-    override fun put(key: String, value: String) {
-        val cipherText = runCatching { KeyStoreHelper.encrypt(value) }.getOrNull() ?: return
-        prefs.edit().putString(key, cipherText).apply()
+    private fun putVerified(key: String, value: String): Boolean {
+        if (value.isEmpty()) {
+            val committed = prefs.edit().putString(key, "").commit()
+            if (committed) {
+                CredentialHealth.clear(key)
+                SecurityAuditManager.logEvent(SecurityAuditEventType.SECRET_UPDATED, key)
+            }
+            return committed
+        }
+        val cipherText = runCatching { KeyStoreHelper.encrypt(value) }.getOrNull()
+        if (cipherText.isNullOrBlank() || KeyStoreHelper.decrypt(cipherText) != value) {
+            CredentialHealth.markEncryptFailed(key)
+            SecurityAuditManager.logEvent(
+                SecurityAuditEventType.SECRET_ENCRYPT_FAILED,
+                key,
+                "encryption or read-back verification failed"
+            )
+            return false
+        }
+        if (!prefs.edit().putString(key, cipherText).commit()) {
+            return false
+        }
+        CredentialHealth.clear(key)
         SecurityAuditManager.logEvent(SecurityAuditEventType.SECRET_UPDATED, key)
+        return true
+    }
+
+    override fun put(key: String, value: String) {
+        putVerified(key, value)
     }
 
     override fun get(key: String): String? {
@@ -57,19 +83,23 @@ class DefaultSecureStorageManager(private val context: Context) : SecureStorageM
     ) {
         val oldPrefs = context.getSharedPreferences(plainPrefsName, Context.MODE_PRIVATE)
         val editor = oldPrefs.edit()
+        var removedAny = false
 
         for (key in keys) {
             if (oldPrefs.contains(key)) {
                 val plainVal = oldPrefs.getString(key, null)
                 if (!plainVal.isNullOrBlank()) {
-                    put(key, plainVal)
-                    if (prefs.contains(key)) {
+                    // Only delete plaintext after encrypted write + read-back verification succeeded!
+                    if (putVerified(key, plainVal) && get(key) == plainVal) {
                         editor.remove(key)
+                        removedAny = true
                     }
                 }
             }
         }
-        editor.apply()
+        if (removedAny) {
+            editor.commit()
+        }
     }
 
     companion object {

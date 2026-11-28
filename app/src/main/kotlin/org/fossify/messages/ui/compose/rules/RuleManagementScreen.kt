@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -27,6 +28,7 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -66,6 +68,7 @@ import org.fossify.messages.ui.compose.theme.TextTertiary
 @Composable
 fun RuleManagementScreen(
     onNavigateBack: (() -> Unit)? = null,
+    embedded: Boolean = false,
     onNavigateToEditor: (ruleId: String?) -> Unit
 ) {
     val context = LocalContext.current
@@ -105,6 +108,7 @@ fun RuleManagementScreen(
 
     Scaffold(
         containerColor = pageBg,
+        contentWindowInsets = if (embedded) WindowInsets(0, 0, 0, 0) else ScaffoldDefaults.contentWindowInsets,
         floatingActionButton = {
             if (rules.isNotEmpty()) {
                 FloatingActionButton(
@@ -127,13 +131,12 @@ fun RuleManagementScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .statusBarsPadding()
         ) {
             // 顶栏与全局开关
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 16.dp),
+                    .padding(horizontal = 20.dp, vertical = if (embedded) 10.dp else 16.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -181,25 +184,40 @@ fun RuleManagementScreen(
                     .padding(horizontal = 20.dp, vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Row(
+                Text("规则作用范围：", fontSize = 12.sp, color = secondaryText)
+                androidx.compose.foundation.lazy.LazyRow(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("规则作用范围：", fontSize = 12.sp, color = secondaryText)
-                    listOf(
+                    val scopeOptions = listOf(
                         org.fossify.messages.forwarding.ForwardingRulesConfig.SCOPE_FORWARDING_ONLY to "仅网络通道",
                         org.fossify.messages.forwarding.ForwardingRulesConfig.SCOPE_FORWARDING_AND_SMS_DIRECT to "含短信直发",
                         org.fossify.messages.forwarding.ForwardingRulesConfig.SCOPE_ALL to "含直发与远控"
-                    ).forEach { (scopeValue, label) ->
-                        androidx.compose.material3.FilterChip(
-                            selected = ruleScope == scopeValue,
+                    )
+                    items(scopeOptions, key = { it.first }) { (scopeValue, label) ->
+                        val selected = ruleScope == scopeValue
+                        Surface(
                             onClick = {
                                 ruleScope = scopeValue
                                 repository.setScope(scopeValue)
                             },
-                            label = { Text(label, fontSize = 11.sp) }
-                        )
+                            shape = RoundedCornerShape(16.dp),
+                            color = if (selected) BrandGreen.copy(alpha = if (isDark) 0.22f else 0.12f) else androidx.compose.material3.MaterialTheme.colorScheme.surface,
+                            border = androidx.compose.foundation.BorderStroke(
+                                1.dp,
+                                if (selected) BrandGreen else androidx.compose.material3.MaterialTheme.colorScheme.outlineVariant
+                            )
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 12.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (selected) BrandGreen else secondaryText,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
                     }
                 }
                 if (rules.isNotEmpty()) {
@@ -208,16 +226,29 @@ fun RuleManagementScreen(
                             replayScope.launch(kotlinx.coroutines.Dispatchers.IO) {
                                 val recentMsgs = runCatching {
                                     val recycledIds = context.messagesDB.getAllRecycleBinMessages().mapTo(HashSet()) { it.id }
-                                    context.messagesDB.getMessagesWithText("%", limit = 60)
-                                        .filter { !it.isScheduled && it.id !in recycledIds }
+                                    context.messagesDB.getMessagesWithText("%", limit = 80)
+                                        .filter { !it.isScheduled && it.isReceivedMessage() && it.id !in recycledIds }
                                         .sortedByDescending { it.date }
                                         .take(20)
                                 }.getOrDefault(emptyList())
+                                val rulesCfg = org.fossify.messages.forwarding.ForwardingRulesConfig(context)
+                                val multiCfg = org.fossify.messages.forwarding.MultiForwardConfig(context)
+                                val rawEnabled = (
+                                    multiCfg.enabledChannelIds() +
+                                        availableInstances.filter { it.enabled && it.hasDispatchConfiguration() }.map { it.channelType }
+                                    ).ifEmpty { org.fossify.messages.forwarding.ForwardingChannels.allRuleChannels.toSet() }
+                                val candidates = rulesCfg.channelCandidatesForScope(rawEnabled)
+                                val simSlotBySubId = runCatching {
+                                    @Suppress("MissingPermission")
+                                    context.getSystemService(android.telephony.SubscriptionManager::class.java)
+                                        ?.activeSubscriptionInfoList
+                                        ?.associate { it.subscriptionId to it.simSlotIndex }
+                                        .orEmpty()
+                                }.getOrDefault(emptyMap())
                                 val engine = org.fossify.messages.forwarding.ForwardingRuleEngine(rules)
-                                val candidates = org.fossify.messages.forwarding.ForwardingChannels.allRuleChannels.toSet()
                                 val instanceNameMap = availableInstances.associate { it.id to it.name }
                                 val lines = if (recentMsgs.isEmpty()) {
-                                    listOf("本机收件箱暂无短信可供仿真试跑。")
+                                    listOf("本机收件箱暂无已接收短信可供仿真试跑。")
                                 } else {
                                     recentMsgs.mapIndexed { idx, m ->
                                         val sender = m.senderPhoneNumber.ifBlank { m.senderName.ifBlank { "未知" } }
@@ -226,12 +257,19 @@ fun RuleManagementScreen(
                                             body = m.body,
                                             subscriptionId = m.subscriptionId,
                                             channelCandidates = candidates,
+                                            simSlotIndex = simSlotBySubId[m.subscriptionId],
                                         )
-                                        val targetDesc = if (dec.targets.isEmpty()) {
+                                        val targetDesc = if (dec.targets.isEmpty() && dec.allowedChannels.isEmpty()) {
                                             "🚫 未命中 (${dec.reason})"
                                         } else {
-                                            val dests = dec.targets.joinToString("、") { t ->
-                                                instanceNameMap[t.instanceId] ?: org.fossify.messages.forwarding.ForwardingChannels.displayName(t.channelType)
+                                            val dests = if (dec.targets.isNotEmpty()) {
+                                                dec.targets.joinToString("、") { t ->
+                                                    instanceNameMap[t.instanceId] ?: org.fossify.messages.forwarding.ForwardingChannels.displayName(t.channelType)
+                                                }
+                                            } else {
+                                                dec.allowedChannels.joinToString("、") { ch ->
+                                                    org.fossify.messages.forwarding.ForwardingChannels.displayName(ch)
+                                                }
                                             }
                                             "✅ 命中 [${dec.matchedRules.joinToString("+") { it.name }}] ➔ $dests"
                                         }

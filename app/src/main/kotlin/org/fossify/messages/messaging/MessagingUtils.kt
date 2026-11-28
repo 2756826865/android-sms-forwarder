@@ -116,6 +116,25 @@ class MessagingUtils(val context: Context) {
     ): List<Uri> {
         val sentUris = mutableListOf<Uri>()
         val isDefaultSms = DeviceCompatHelper.isDefaultSmsApp(context)
+        val perRecipientMessageId = if (addresses.size > 1 ||
+            (messageId != null && messageId >= IncomingSmsService.SYNTHETIC_MESSAGE_BASE)
+        ) {
+            if (messageId != null) {
+                if (messageId < IncomingSmsService.SYNTHETIC_MESSAGE_BASE) {
+                    runCatching {
+                        context.contentResolver.delete(
+                            Sms.CONTENT_URI,
+                            "${Sms._ID} = ?",
+                            arrayOf(messageId.toString())
+                        )
+                    }
+                }
+                runCatching { context.messagesDB.deleteByKey(messageId, false) }
+            }
+            null
+        } else {
+            messageId
+        }
         if (addresses.size > 1) {
             val broadCastThreadId = runCatching { context.getThreadId(addresses.toSet()) }.getOrDefault(0L)
             val mergedAddresses = addresses.joinToString(ADDRESS_SEPARATOR)
@@ -124,7 +143,7 @@ class MessagingUtils(val context: Context) {
                     subId = subId, dest = mergedAddresses, text = text,
                     timestamp = System.currentTimeMillis(), threadId = broadCastThreadId,
                     status = Sms.Sent.STATUS_COMPLETE, type = Sms.Sent.MESSAGE_TYPE_SENT,
-                    messageId = messageId
+                    messageId = null
                 )
             } else if (broadCastThreadId > 0L) {
                 runCatching {
@@ -132,7 +151,7 @@ class MessagingUtils(val context: Context) {
                         subId = subId, dest = mergedAddresses, text = text,
                         timestamp = System.currentTimeMillis(), threadId = broadCastThreadId,
                         status = Sms.Sent.STATUS_COMPLETE, type = Sms.Sent.MESSAGE_TYPE_SENT,
-                        messageId = messageId
+                        messageId = null
                     )
                 }
             }
@@ -152,7 +171,7 @@ class MessagingUtils(val context: Context) {
                     insertSmsMessage(
                         subId = subId, dest = address, text = text,
                         timestamp = System.currentTimeMillis(), threadId = providerThreadId,
-                        messageId = messageId
+                        messageId = perRecipientMessageId
                     )
                 }.getOrElse { e ->
                     if (isDefaultSms) throw e
@@ -192,7 +211,7 @@ class MessagingUtils(val context: Context) {
                             )
                     )
                 }
-                val verify = context.messagesDB.getMessageWithId(insertedId)
+                val verify = context.messagesDB.getMessageWithKey(insertedId, false)
                 val isVerified = verify != null && verify.threadId == threadId && verify.senderPhoneNumber == address
 
                 if (!isVerified) {
@@ -232,7 +251,7 @@ class MessagingUtils(val context: Context) {
                 if (insertedId < IncomingSmsService.SYNTHETIC_MESSAGE_BASE) {
                     updateSmsMessageSendingStatus(messageUri, Sms.Outbox.MESSAGE_TYPE_FAILED)
                 }
-                if (insertedId > 0L) context.messagesDB.updateType(insertedId, Sms.MESSAGE_TYPE_FAILED)
+                if (insertedId > 0L) context.messagesDB.updateTypeByKey(insertedId, false, Sms.MESSAGE_TYPE_FAILED)
                 throw e
             }
         }

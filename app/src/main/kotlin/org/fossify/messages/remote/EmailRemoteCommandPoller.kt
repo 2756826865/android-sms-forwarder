@@ -2,11 +2,14 @@ package org.fossify.messages.remote
 
 import android.content.Context
 import android.util.Log
-import java.io.BufferedReader
+import java.io.BufferedInputStream
 import java.io.BufferedWriter
-import java.io.InputStreamReader
+import java.io.ByteArrayOutputStream
+import java.io.EOFException
+import java.io.InputStream
 import java.io.OutputStreamWriter
 import java.net.Socket
+import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLSocket
@@ -26,6 +29,18 @@ class EmailRemoteCommandPoller(
     private val running = AtomicBoolean(false)
     private var loopThread: Thread? = null
     private val activeSocket = java.util.concurrent.atomic.AtomicReference<Socket?>()
+
+    private data class ImapLiteral(
+        val descriptor: String,
+        val bytes: ByteArray,
+    )
+
+    private data class ImapCommandResponse(
+        val protocolLines: List<String>,
+        val literals: List<ImapLiteral>,
+    ) {
+        val lastLine: String? get() = protocolLines.lastOrNull()
+    }
 
     fun start(intervalMs: Long = 60_000L, onStatus: (String) -> Unit = {}) {
         if (!running.compareAndSet(false, true)) return
@@ -47,7 +62,6 @@ class EmailRemoteCommandPoller(
                 }
 
                 val sleepTime = if (consecutiveErrors > 0) {
-                    // 指数退避：从 intervalMs 开始加倍，上限 5 分钟 (300,000ms)
                     val backoff = (intervalMs * (1L shl (consecutiveErrors.coerceAtMost(5) - 1))).coerceIn(intervalMs, 300_000L)
                     onStatus("连接异常，将在 ${backoff / 1000} 秒后重试 (第 $consecutiveErrors 次退避)")
                     backoff
@@ -56,7 +70,7 @@ class EmailRemoteCommandPoller(
                 }
 
                 try {
-                        networkWakeup.await(sleepTime)
+                    networkWakeup.await(sleepTime)
                 } catch (_: InterruptedException) {
                     break
                 }
@@ -120,31 +134,25 @@ class EmailRemoteCommandPoller(
             activeSocket.set(socket)
             socket.use { s ->
                 s.soTimeout = 15_000
-                val reader = BufferedReader(InputStreamReader(s.inputStream, StandardCharsets.UTF_8))
+                val rawIn = BufferedInputStream(s.inputStream, 8192)
                 val writer = BufferedWriter(OutputStreamWriter(s.outputStream, StandardCharsets.UTF_8))
 
                 // STARTTLS 分支已在 createSocket 中读取过明文 banner；TLS 握手后不会再发第二次。
-                if (isSsl) reader.readLine()
+                if (isSsl) {
+                    readLineBytes(rawIn)
+                }
 
                 var tagId = 1
-                fun send(cmd: String): List<String> {
+                fun send(cmd: String): ImapCommandResponse {
                     val tag = "A%04d".format(tagId++)
                     writer.write("$tag $cmd\r\n")
                     writer.flush()
-                    val lines = mutableListOf<String>()
-                    while (true) {
-                        val line = reader.readLine() ?: break
-                        lines.add(line)
-                        if (line.startsWith("$tag OK") || line.startsWith("$tag NO") || line.startsWith("$tag BAD")) {
-                            break
-                        }
-                    }
-                    return lines
+                    return readTaggedImapResponse(rawIn, tag)
                 }
 
                 val loginResp = send("LOGIN ${quoteImap(user)} ${quoteImap(pass)}")
                 if (!isTaggedOk(loginResp)) {
-                    val err = "IMAP 登录失败：${loginResp.lastOrNull()}"
+                    val err = "IMAP 登录失败：${loginResp.lastLine}"
                     config.appendEmailRemoteLog(err)
                     onStatus(err)
                     if (isCurrent())
@@ -152,9 +160,6 @@ class EmailRemoteCommandPoller(
                     return 0
                 }
 
-                // 网易 163/126/yeah 的 IMAP 服务要求认证后主动发送 RFC 2971 ID，
-                // 否则后续 SELECT 可能返回 "Unsafe Login"。其他邮箱若不支持 ID，
-                // 通常返回 BAD；该能力声明不应阻断标准 IMAP 流程。
                 val idResp = send(
                     "ID (\"name\" \"SMS Forwarder\" \"version\" \"${BuildConfig.VERSION_NAME}\" " +
                         "\"vendor\" \"Fossify\" \"support-email\" \"noreply@localhost\")"
@@ -165,25 +170,26 @@ class EmailRemoteCommandPoller(
                 ) {
                     val idAccepted = isTaggedOk(idResp)
                     if (!idAccepted) {
-                        val err = "网易 IMAP ID 身份声明失败：${idResp.lastOrNull()}"
+                        val err = "网易 IMAP ID 身份声明失败：${idResp.lastLine}"
                         config.appendEmailRemoteLog(err)
                         onStatus(err)
                     }
                 }
 
                 val selectResp = send("SELECT INBOX")
-                check(isTaggedOk(selectResp)) { "IMAP SELECT INBOX 失败：${selectResp.lastOrNull()}" }
+                check(isTaggedOk(selectResp)) { "IMAP SELECT INBOX 失败：${selectResp.lastLine}" }
                 if (isCurrent())
                     repo.updateConnectionState(instance.id, RemoteSourceConnectionState.READY)
                 onStatus("IMAP 连接就绪，正在检查收件箱…")
-                val uidValidity = selectResp.asSequence()
+                val uidValidity = selectResp.protocolLines.asSequence()
                     .mapNotNull { UID_VALIDITY_REGEX.find(it)?.groupValues?.getOrNull(1) }
                     .firstOrNull()
                     .orEmpty()
                 val searchResp = send("UID SEARCH UNSEEN")
-                check(isTaggedOk(searchResp)) { "IMAP UID SEARCH 失败：${searchResp.lastOrNull()}" }
-                val unseenLine = searchResp.firstOrNull { it.startsWith("* SEARCH") }.orEmpty()
-                val messageUids = unseenLine.removePrefix("* SEARCH").trim().split("\\s+".toRegex()).filter(String::isNotBlank)
+                check(isTaggedOk(searchResp)) { "IMAP UID SEARCH 失败：${searchResp.lastLine}" }
+                val unseenLine = searchResp.protocolLines.firstOrNull { it.startsWith("* SEARCH", ignoreCase = true) }.orEmpty()
+                val messageUids = unseenLine.replaceFirst(Regex("^\\*\\s+SEARCH", RegexOption.IGNORE_CASE), "")
+                    .trim().split("\\s+".toRegex()).filter(String::isNotBlank)
 
                 val authorizedSenders = instance.authorizedUsers
 
@@ -191,14 +197,14 @@ class EmailRemoteCommandPoller(
                     val checkedKey = "$host|$user|$uidValidity|$uid"
                     if (wasNonCommandChecked(checkedKey)) continue
 
-                    val fetchLines = send(
+                    val fetchResp = send(
                         "UID FETCH $uid (INTERNALDATE BODY.PEEK[HEADER.FIELDS " +
                             "(FROM SUBJECT MESSAGE-ID DATE CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] BODY.PEEK[TEXT])"
                     )
-                    check(isTaggedOk(fetchLines)) { "IMAP UID FETCH 失败：${fetchLines.lastOrNull()}" }
-                    val textMarkerIdx = fetchLines.indexOfFirst { it.contains("BODY[TEXT]", ignoreCase = true) }
-                    val headerLines = if (textMarkerIdx >= 0) fetchLines.subList(0, textMarkerIdx + 1) else fetchLines
-                    val unfoldedHeaders = headerLines.joinToString("\n").replace(Regex("\\r?\\n[ \\t]+"), " ")
+                    check(isTaggedOk(fetchResp)) { "IMAP UID FETCH 失败：${fetchResp.lastLine}" }
+
+                    val (headerRawText, bodyRawBytes) = extractHeaderAndBodySections(fetchResp)
+                    val unfoldedHeaders = headerRawText.replace(Regex("\\r?\\n[ \\t]+"), " ")
 
                     val rawFrom = extractHeader(unfoldedHeaders, "From")
                     val decodedFrom = decodeMimeHeader(rawFrom)
@@ -209,7 +215,8 @@ class EmailRemoteCommandPoller(
                     val messageId = extractHeader(unfoldedHeaders, "Message-ID").ifBlank { "email-$uidValidity-$uid" }
                     val contentType = extractHeader(unfoldedHeaders, "Content-Type")
                     val transferEncoding = extractHeader(unfoldedHeaders, "Content-Transfer-Encoding").lowercase()
-                    val emailReceivedAt = parseEmailReceivedAt(headerLines.joinToString("\n"), extractHeader(unfoldedHeaders, "Date"))
+                    val protocolJoined = fetchResp.protocolLines.joinToString("\n")
+                    val emailReceivedAt = parseEmailReceivedAt(protocolJoined, extractHeader(unfoldedHeaders, "Date"))
 
                     if (instance.whitelistEnabled) {
                         val isAuthorized = authorizedSenders.any { auth ->
@@ -227,7 +234,7 @@ class EmailRemoteCommandPoller(
                     val subjectCmd = RemoteSmsCommand.parse(decodedSubject, customPrefix)
                     val subjectQuery = if (subjectCmd == null) RemoteQueryExecutor.parseQuery(decodedSubject, customPrefix) else null
                     val bodyCandidate = if (subjectCmd == null && subjectQuery == null) {
-                        extractBodyCommandLine(fetchLines, contentType, transferEncoding, customPrefix)
+                        extractBodyCommandLine(bodyRawBytes, contentType, transferEncoding, customPrefix)
                     } else {
                         null
                     }
@@ -237,12 +244,20 @@ class EmailRemoteCommandPoller(
                         else -> null
                     }
                     if (matchedRawContent != null) {
-                        if (handleEmailCommand(matchedRawContent, senderEmail, messageId, instance.id, emailReceivedAt)) {
-                            send("UID STORE $uid +FLAGS (\\Seen)")
-                            processedCount++
+                        when (handleEmailCommand(matchedRawContent, senderEmail, messageId, instance.id, emailReceivedAt)) {
+                            is RemoteProcessResult.Success -> {
+                                send("UID STORE $uid +FLAGS (\\Seen)")
+                                processedCount++
+                            }
+                            is RemoteProcessResult.Ignored -> {
+                                // Ignored (e.g. source disabled / out of window): NEVER mark +FLAGS (\Seen)!
+                                rememberNonCommandChecked(checkedKey)
+                            }
+                            else -> {
+                                rememberNonCommandChecked(checkedKey)
+                            }
                         }
                     } else {
-                        // 普通未读邮件不应被本应用擅自标记为已读，同时也不应每分钟重复下载全文。
                         rememberNonCommandChecked(checkedKey)
                     }
                 }
@@ -265,14 +280,117 @@ class EmailRemoteCommandPoller(
         return processedCount
     }
 
+    /**
+     * Byte-accurate RFC 3501 IMAP response reader:
+     * - Respects `{N}` literal byte counts so payload lines starting with `A0005 OK` can NEVER terminate framing early;
+     * - Matches tagged `OK` / `NO` / `BAD` case-insensitively on protocol lines only.
+     */
+    private fun readTaggedImapResponse(input: InputStream, tag: String): ImapCommandResponse {
+        val protocolLines = mutableListOf<String>()
+        val literals = mutableListOf<ImapLiteral>()
+        val tagPattern = Regex("^${Regex.escape(tag)}\\s+(?:OK|NO|BAD)(?:\\s|$).*", RegexOption.IGNORE_CASE)
+
+        while (true) {
+            val lineBytes = readLineBytes(input) ?: break
+            var seg = String(lineBytes, StandardCharsets.ISO_8859_1)
+            protocolLines.add(seg)
+            if (tagPattern.matches(seg)) {
+                break
+            }
+            while (true) {
+                val litMatch = LITERAL_COUNT_REGEX.find(seg) ?: break
+                val byteCount = litMatch.groupValues[1].toIntOrNull() ?: break
+                check(byteCount in 0..MAX_IMAP_LITERAL_BYTES) {
+                    "IMAP literal size $byteCount exceeds safety limit"
+                }
+                val litBytes = readExactBytes(input, byteCount)
+                literals.add(ImapLiteral(descriptor = seg, bytes = litBytes))
+                val contBytes = readLineBytes(input) ?: break
+                seg = String(contBytes, StandardCharsets.ISO_8859_1)
+                protocolLines.add(seg)
+            }
+        }
+        return ImapCommandResponse(protocolLines = protocolLines, literals = literals)
+    }
+
+    private fun readLineBytes(input: InputStream): ByteArray? {
+        val out = ByteArrayOutputStream(128)
+        while (true) {
+            val b = input.read()
+            if (b < 0) {
+                return if (out.size() == 0) null else out.toByteArray()
+            }
+            if (b == '\n'.code) {
+                val arr = out.toByteArray()
+                return if (arr.isNotEmpty() && arr.last() == '\r'.code.toByte()) {
+                    arr.copyOf(arr.size - 1)
+                } else {
+                    arr
+                }
+            }
+            out.write(b)
+            check(out.size() <= MAX_IMAP_LINE_BYTES) { "IMAP protocol line too long" }
+        }
+    }
+
+    private fun readExactBytes(input: InputStream, count: Int): ByteArray {
+        if (count == 0) return ByteArray(0)
+        val buf = ByteArray(count)
+        var offset = 0
+        while (offset < count) {
+            val n = input.read(buf, offset, count - offset)
+            if (n < 0) throw EOFException("Unexpected EOF while reading $count-byte IMAP literal (read $offset)")
+            offset += n
+        }
+        return buf
+    }
+
+    /**
+     * Extracts `BODY[HEADER.FIELDS ...]` and `BODY[TEXT]` regardless of the order returned by the IMAP server.
+     */
+    private fun extractHeaderAndBodySections(resp: ImapCommandResponse): Pair<String, ByteArray> {
+        var headerBytes = resp.literals
+            .firstOrNull { it.descriptor.contains("BODY[HEADER", ignoreCase = true) }
+            ?.bytes
+        var textBytes = resp.literals
+            .firstOrNull { it.descriptor.contains("BODY[TEXT]", ignoreCase = true) }
+            ?.bytes
+
+        if (headerBytes == null || textBytes == null) {
+            val joinedProtocol = resp.protocolLines.joinToString("\n")
+            if (headerBytes == null) {
+                val inlineHdr = INLINE_QUOTED_HEADER_REGEX.find(joinedProtocol)?.groupValues?.getOrNull(1)
+                if (inlineHdr != null) {
+                    headerBytes = unescapeImapQuoted(inlineHdr).toByteArray(StandardCharsets.ISO_8859_1)
+                }
+            }
+            if (textBytes == null) {
+                val inlineTxt = INLINE_QUOTED_TEXT_REGEX.find(joinedProtocol)?.groupValues?.getOrNull(1)
+                if (inlineTxt != null) {
+                    textBytes = unescapeImapQuoted(inlineTxt).toByteArray(StandardCharsets.ISO_8859_1)
+                }
+            }
+        }
+
+        val headerText = if (headerBytes != null) {
+            String(headerBytes, StandardCharsets.UTF_8)
+        } else {
+            resp.protocolLines.dropLast(1).joinToString("\n")
+        }
+        return headerText to (textBytes ?: ByteArray(0))
+    }
+
+    private fun unescapeImapQuoted(value: String): String =
+        value.replace("\\\"", "\"").replace("\\\\", "\\")
+
     private fun handleEmailCommand(
         rawContent: String,
         sender: String,
         messageId: String,
         activeInstanceId: String,
         emailReceivedAt: Long,
-    ): Boolean {
-        if (!isCurrent()) return false
+    ): RemoteProcessResult {
+        if (!isCurrent()) return RemoteProcessResult.Ignored("poller stopped")
         val config = MultiForwardConfig(context)
         val envelope = RemoteCommandEnvelope(
             sourceType = RemoteSourceType.EMAIL,
@@ -283,7 +401,8 @@ class EmailRemoteCommandPoller(
             receivedAt = emailReceivedAt
         )
 
-        when (val result = RemoteCommandProcessor.process(context, envelope)) {
+        val result = RemoteCommandProcessor.process(context, envelope)
+        when (result) {
             is RemoteProcessResult.Success -> {
                 config.appendEmailRemoteLog("收到指令并加入队列 -> ${result.target} (发件人: $sender)")
             }
@@ -295,16 +414,16 @@ class EmailRemoteCommandPoller(
             }
             is RemoteProcessResult.Ignored -> {}
         }
-        return true
+        return result
     }
 
     private fun extractHeader(text: String, name: String): String {
-        val pattern = "(?i)^$name:\\s*(.+)$".toRegex(RegexOption.MULTILINE)
+        val pattern = "(?i)^${Regex.escape(name)}:\\s*(.+)$".toRegex(RegexOption.MULTILINE)
         return pattern.find(text)?.groupValues?.getOrNull(1)?.trim().orEmpty()
     }
 
-    private fun isTaggedOk(lines: List<String>): Boolean =
-        lines.lastOrNull()?.matches(Regex("A\\d{4} OK(?:\\s|$).*", RegexOption.IGNORE_CASE)) == true
+    private fun isTaggedOk(resp: ImapCommandResponse): Boolean =
+        resp.lastLine?.matches(Regex("A\\d{4}\\s+OK(?:\\s|$).*", RegexOption.IGNORE_CASE)) == true
 
     private fun extractEmailAddress(raw: String): String {
         val bracketMatch = "<([^>]+)>".toRegex().find(raw)
@@ -318,20 +437,40 @@ class EmailRemoteCommandPoller(
         return raw.trim().lowercase()
     }
 
+    private fun resolveCharset(contentTypeOrName: String): Charset {
+        val rawName = if (contentTypeOrName.contains("charset", ignoreCase = true)) {
+            Regex("""charset\s*=\s*"?([^";\s]+)"?""", RegexOption.IGNORE_CASE)
+                .find(contentTypeOrName)
+                ?.groupValues
+                ?.getOrNull(1)
+                ?.trim()
+                .orEmpty()
+        } else {
+            contentTypeOrName.trim().trim('"')
+        }
+        if (rawName.isEmpty()) return Charsets.UTF_8
+        val normalized = when (rawName.lowercase()) {
+            "gb2312", "gbk", "cp936", "ms936", "x-euc-cn" -> "GBK"
+            "gb18030" -> "GB18030"
+            "utf8", "utf-8" -> "UTF-8"
+            else -> rawName
+        }
+        return runCatching { Charset.forName(normalized) }.getOrDefault(Charsets.UTF_8)
+    }
+
     private fun decodeMimeHeader(raw: String): String = runCatching {
+        // Collapse RFC 2047 whitespace between adjacent encoded-words before decoding
+        val collapsed = raw.replace(Regex("""(\?=)\s+(=\?)"""), "$1$2")
         val pattern = """=\?([a-zA-Z0-9_-]+)\?([bBqQ])\?([^?]+)\?=""".toRegex()
-        pattern.replace(raw) { match ->
-            val charsetName = match.groupValues[1]
+        pattern.replace(collapsed) { match ->
+            val charset = resolveCharset(match.groupValues[1])
             val encoding = match.groupValues[2].uppercase()
             val encodedText = match.groupValues[3]
-            val charset = runCatching { java.nio.charset.Charset.forName(charsetName) }.getOrDefault(Charsets.UTF_8)
             if (encoding == "B") {
                 val bytes = android.util.Base64.decode(encodedText, android.util.Base64.DEFAULT)
                 String(bytes, charset)
             } else if (encoding == "Q") {
-                val bytes = encodedText.replace('_', ' ').replace("=([0-9A-Fa-f]{2})".toRegex()) { hexMatch ->
-                    hexMatch.groupValues[1].toInt(16).toChar().toString()
-                }.toByteArray(Charsets.ISO_8859_1)
+                val bytes = decodeQuotedPrintableBytes(encodedText.replace('_', ' ').toByteArray(StandardCharsets.ISO_8859_1), softLineBreaks = false)
                 String(bytes, charset)
             } else {
                 match.value
@@ -347,16 +486,16 @@ class EmailRemoteCommandPoller(
         } else {
             val plainSocket = Socket(host, port).apply { soTimeout = 15_000 }
             try {
-                val reader = BufferedReader(InputStreamReader(plainSocket.inputStream, StandardCharsets.UTF_8))
+                val rawIn = plainSocket.inputStream
                 val writer = BufferedWriter(OutputStreamWriter(plainSocket.outputStream, StandardCharsets.UTF_8))
-                check(reader.readLine()?.startsWith("* OK", ignoreCase = true) == true) {
+                val banner = readLineBytes(rawIn)?.let { String(it, StandardCharsets.ISO_8859_1) }
+                check(banner?.startsWith("* OK", ignoreCase = true) == true) {
                     "IMAP 服务器未返回有效欢迎消息"
                 }
                 writer.write("A0000 STARTTLS\r\n")
                 writer.flush()
-                val accepted = generateSequence { reader.readLine() }
-                    .firstOrNull { it.startsWith("A0000 ", ignoreCase = true) }
-                    ?.startsWith("A0000 OK", ignoreCase = true) == true
+                val startTlsResp = readTaggedImapResponse(rawIn, "A0000")
+                val accepted = startTlsResp.lastLine?.matches(Regex("A0000\\s+OK(?:\\s|$).*", RegexOption.IGNORE_CASE)) == true
                 check(accepted) { "IMAP 服务器不支持 STARTTLS，已拒绝明文登录" }
 
                 (SSLSocketFactory.getDefault() as SSLSocketFactory)
@@ -393,32 +532,21 @@ class EmailRemoteCommandPoller(
     }
 
     private fun extractBodyCommandLine(
-        fetchLines: List<String>,
+        rawBodyBytes: ByteArray,
         contentType: String,
         transferEncoding: String,
         customPrefix: String,
     ): String? {
-        val textStartIdx = fetchLines.indexOfFirst { it.contains("BODY[TEXT]", ignoreCase = true) }
-        val rawBodyLines = if (textStartIdx >= 0 && textStartIdx + 1 < fetchLines.size) {
-            val slice = fetchLines.subList(textStartIdx + 1, fetchLines.size - 1).toMutableList()
-            // 仅剥离 IMAP FETCH 响应末尾单独成行或包裹在最后一行的右括号，不误删短信正文自身的括号
-            while (slice.isNotEmpty() && slice.last().trim() == ")") {
-                slice.removeAt(slice.lastIndex)
-            }
-            slice
-        } else {
-            emptyList()
-        }
-        if (rawBodyLines.isEmpty()) return null
-        val joinedRaw = rawBodyLines.joinToString("\n")
+        if (rawBodyBytes.isEmpty()) return null
+        val defaultCharset = resolveCharset(contentType)
         val boundary = Regex("""boundary\s*=\s*"?([^";\s]+)"?""", RegexOption.IGNORE_CASE)
             .find(contentType)
             ?.groupValues
             ?.getOrNull(1)
         val candidateTexts = if (!boundary.isNullOrBlank()) {
-            extractMultipartPlainBodies(joinedRaw, boundary)
+            extractMultipartPlainBodies(rawBodyBytes, boundary, defaultCharset)
         } else {
-            listOf(decodeMimeBody(rawBodyLines, joinedRaw, transferEncoding))
+            listOf(decodeMimeBody(rawBodyBytes, transferEncoding, defaultCharset))
         }
         for (decodedBody in candidateTexts) {
             val matchedLine = decodedBody.lineSequence()
@@ -434,37 +562,80 @@ class EmailRemoteCommandPoller(
         return null
     }
 
-    private fun extractMultipartPlainBodies(rawMultipart: String, boundary: String): List<String> {
+    private fun extractMultipartPlainBodies(rawMultipartBytes: ByteArray, boundary: String, fallbackCharset: Charset): List<String> {
+        // Use ISO-8859-1 1:1 byte preservation while splitting MIME parts so GBK/GB18030 raw bytes remain intact!
+        val rawLatin1 = String(rawMultipartBytes, StandardCharsets.ISO_8859_1)
         val delimiter = "--$boundary"
-        return rawMultipart.split(delimiter)
+        return rawLatin1.split(delimiter)
             .drop(1)
             .filterNot { it.trimStart().startsWith("--") }
             .mapNotNull { part ->
-                val splitIdx = part.indexOf("\n\n")
-                if (splitIdx < 0) return@mapNotNull null
+                val crlfSplit = part.indexOf("\r\n\r\n")
+                val lfSplit = part.indexOf("\n\n")
+                val (splitIdx, sepLen) = when {
+                    crlfSplit >= 0 && (lfSplit < 0 || crlfSplit < lfSplit) -> crlfSplit to 4
+                    lfSplit >= 0 -> lfSplit to 2
+                    else -> return@mapNotNull null
+                }
                 val partHeaders = part.substring(0, splitIdx).replace(Regex("\\r?\\n[ \\t]+"), " ")
-                val partType = extractHeader(partHeaders, "Content-Type").lowercase()
-                if (partType.isNotBlank() && !partType.contains("text/plain")) return@mapNotNull null
+                val partTypeRaw = extractHeader(partHeaders, "Content-Type")
+                val partTypeLower = partTypeRaw.lowercase()
+                if (partTypeLower.isNotBlank() && !partTypeLower.contains("text/plain")) return@mapNotNull null
+                val partCharset = if (partTypeRaw.contains("charset", ignoreCase = true)) {
+                    resolveCharset(partTypeRaw)
+                } else {
+                    fallbackCharset
+                }
                 val partEncoding = extractHeader(partHeaders, "Content-Transfer-Encoding").lowercase()
-                val partBody = part.substring(splitIdx + 2).trim()
-                decodeMimeBody(partBody.lines(), partBody, partEncoding)
+                val partBodyBytes = part.substring(splitIdx + sepLen).trim('\r', '\n')
+                    .toByteArray(StandardCharsets.ISO_8859_1)
+                decodeMimeBody(partBodyBytes, partEncoding, partCharset)
             }
     }
 
-    private fun decodeMimeBody(lines: List<String>, joinedRaw: String, transferEncoding: String): String {
+    private fun decodeQuotedPrintableBytes(raw: ByteArray, softLineBreaks: Boolean): ByteArray {
+        val out = ByteArrayOutputStream(raw.size)
+        var i = 0
+        while (i < raw.size) {
+            val b = raw[i].toInt() and 0xFF
+            if (b == '='.code) {
+                if (softLineBreaks && i + 1 < raw.size && raw[i + 1] == '\n'.code.toByte()) {
+                    i += 2
+                    continue
+                }
+                if (softLineBreaks && i + 2 < raw.size &&
+                    raw[i + 1] == '\r'.code.toByte() && raw[i + 2] == '\n'.code.toByte()
+                ) {
+                    i += 3
+                    continue
+                }
+                if (i + 2 < raw.size) {
+                    val h1 = Character.digit(raw[i + 1].toInt().toChar(), 16)
+                    val h2 = Character.digit(raw[i + 2].toInt().toChar(), 16)
+                    if (h1 >= 0 && h2 >= 0) {
+                        out.write((h1 shl 4) or h2)
+                        i += 3
+                        continue
+                    }
+                }
+            }
+            out.write(b)
+            i++
+        }
+        return out.toByteArray()
+    }
+
+    private fun decodeMimeBody(rawBytes: ByteArray, transferEncoding: String, charset: Charset): String {
         return when {
             transferEncoding.contains("base64") -> runCatching {
-                val compact = lines.joinToString("") { it.trim() }
-                String(android.util.Base64.decode(compact, android.util.Base64.DEFAULT), Charsets.UTF_8)
-            }.getOrDefault(joinedRaw)
+                val compactAscii = String(rawBytes, StandardCharsets.ISO_8859_1)
+                    .filterNot { it == '\r' || it == '\n' || it == ' ' || it == '\t' }
+                String(android.util.Base64.decode(compactAscii, android.util.Base64.DEFAULT), charset)
+            }.getOrElse { String(rawBytes, charset) }
             transferEncoding.contains("quoted-printable") -> runCatching {
-                val softJoined = joinedRaw.replace("=\r\n", "").replace("=\n", "")
-                val bytes = softJoined.replace("=([0-9A-Fa-f]{2})".toRegex()) { m ->
-                    m.groupValues[1].toInt(16).toChar().toString()
-                }.toByteArray(Charsets.ISO_8859_1)
-                String(bytes, Charsets.UTF_8)
-            }.getOrDefault(joinedRaw)
-            else -> joinedRaw
+                String(decodeQuotedPrintableBytes(rawBytes, softLineBreaks = true), charset)
+            }.getOrElse { String(rawBytes, charset) }
+            else -> String(rawBytes, charset)
         }
     }
 
@@ -512,6 +683,11 @@ class EmailRemoteCommandPoller(
         private const val PREFS_CHECKED_MAIL = "email_remote_checked_mail"
         private const val KEY_CHECKED_NON_COMMANDS = "non_command_uids"
         private const val MAX_CHECKED_NON_COMMANDS = 500
+        private const val MAX_IMAP_LINE_BYTES = 65_536
+        private const val MAX_IMAP_LITERAL_BYTES = 4 * 1024 * 1024
+        private val LITERAL_COUNT_REGEX = Regex("""\{(\d+)\+?\}\s*$""")
+        private val INLINE_QUOTED_HEADER_REGEX = Regex("""BODY\[HEADER[^\]]*\]\s+"((?:\\.|[^"\\])*)"""", RegexOption.IGNORE_CASE)
+        private val INLINE_QUOTED_TEXT_REGEX = Regex("""BODY\[TEXT\]\s+"((?:\\.|[^"\\])*)"""", RegexOption.IGNORE_CASE)
         private val UID_VALIDITY_REGEX = "\\[UIDVALIDITY\\s+(\\d+)]".toRegex(RegexOption.IGNORE_CASE)
         private val INTERNAL_DATE_REGEX = "INTERNALDATE\\s+\"([^\"]+)\"".toRegex(RegexOption.IGNORE_CASE)
     }

@@ -252,6 +252,73 @@ class ForwardingHistoryStore(context: Context) {
         } }
     }
 
+    /**
+     * Returns work IDs that have verified WorkManager admission, worker execution, or authoritative
+     * terminal/skip state. Excludes orphaned rows where `status IN ('queued', 'unknown')`, `attempts == 0`,
+     * and `retry_payload` is null/empty (e.g. process died between `registerQueued()` and `WorkManager.enqueueUniqueWork()`).
+     */
+    fun admittedWorkIds(): Set<String> = synchronized(lock) {
+        database.rawQuery(
+            "SELECT work_id, status, retry_payload, payload, sms_phase FROM history WHERE is_test = 0",
+            null,
+        ).use { cursor ->
+            buildSet {
+                while (cursor.moveToNext()) {
+                    val workId = cursor.getString(0).orEmpty()
+                    if (workId.isBlank()) continue
+                    val status = cursor.getString(1).orEmpty()
+                    val retryPayload = if (cursor.isNull(2)) "" else cursor.getString(2).orEmpty()
+                    val smsPhase = cursor.getString(4).orEmpty()
+                    if (status !in setOf(STATUS_QUEUED, STATUS_UNKNOWN) ||
+                        retryPayload.isNotBlank() ||
+                        smsPhase.isNotBlank()
+                    ) {
+                        add(workId)
+                        continue
+                    }
+                    val attempts = runCatching {
+                        JSONObject(cursor.getString(3).orEmpty()).optInt("attempts", 0)
+                    }.getOrDefault(0)
+                    if (attempts > 0) {
+                        add(workId)
+                    }
+                }
+            }
+        }
+    }
+
+    fun reopenUnadmittedUnknown(recordId: String): Boolean = synchronized(lock) {
+        val db = database
+        db.beginTransaction()
+        var reopened = false
+        try {
+            val current = readRecord(db, recordId)
+            val hasSnapshot = db.rawQuery(
+                "SELECT retry_payload, sms_phase FROM history WHERE record_id = ?",
+                arrayOf(recordId),
+            ).use { c ->
+                c.moveToFirst() &&
+                    ((!c.isNull(0) && c.getString(0).orEmpty().isNotBlank()) || c.getString(1).orEmpty().isNotBlank())
+            }
+            if (current != null && current.status == STATUS_UNKNOWN && current.attempts == 0 && !hasSnapshot) {
+                writeRecord(
+                    db,
+                    current.copy(
+                        status = STATUS_QUEUED,
+                        detail = "恢复未完成入队的发送任务",
+                        updatedAt = System.currentTimeMillis(),
+                    ),
+                )
+                reopened = true
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        if (reopened) notifyChanged()
+        reopened
+    }
+
     fun count(): Int = synchronized(lock) {
         database.rawQuery("SELECT COUNT(*) FROM history", null).use { it.moveToFirst(); it.getInt(0) }
     }

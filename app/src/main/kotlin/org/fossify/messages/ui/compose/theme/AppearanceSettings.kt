@@ -11,9 +11,72 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Modifier
 
+internal const val DEFAULT_AESTHETIC_KEY_COLOR: Int = 0xFF2B5CE6.toInt()
+
+internal data class AestheticThemePreset(
+    val name: String,
+    val subtitle: String,
+    val colorInt: Int,
+)
+
+internal val AESTHETIC_THEME_PRESETS = listOf(
+    AestheticThemePreset("星际钴蓝", "清透科技 · 默认", 0xFF2B5CE6.toInt()),
+    AestheticThemePreset("松石翡翠", "温润青松 · 雅致", 0xFF0F8A5F.toInt()),
+    AestheticThemePreset("苍穹青黛", "东方青黛 · 极客", 0xFF0E7490.toInt()),
+    AestheticThemePreset("暮光鸢尾", "现代紫蓝 · 柔和", 0xFF5B5BD6.toInt()),
+    AestheticThemePreset("森系鼠尾草", "莫兰迪绿 · 护眼", 0xFF4A7C59.toInt()),
+    AestheticThemePreset("琥珀暖金", "秋日暖棕 · 质感", 0xFFD97706.toInt()),
+    AestheticThemePreset("绯樱珊瑚", "灵动胭脂 · 醒目", 0xFFE11D48.toInt()),
+    AestheticThemePreset("曜石岩灰", "无印极简 · 沉稳", 0xFF334155.toInt()),
+)
+
+internal fun resolveAppearanceSummary(settings: Appearance): String {
+    val modeName = when (settings.mode) {
+        1 -> "浅色模式"
+        2 -> "深色模式"
+        else -> "跟随系统"
+    }
+    val colorName = if (settings.dynamic) {
+        "壁纸动态取色"
+    } else {
+        AESTHETIC_THEME_PRESETS.firstOrNull { it.colorInt == settings.keyColor }?.name
+            ?: if (settings.keyColor != 0) "#%06X".format(settings.keyColor and 0xFFFFFF) else "星际钴蓝"
+    }
+    val uiStyle = if (settings.material) "现代卡片" else "圆润分组"
+    return "$colorName · $modeName · $uiStyle"
+}
+
 internal val LocalAppearance = staticCompositionLocalOf { Appearance() }
 internal val LocalSetAppearance = staticCompositionLocalOf<(Appearance) -> Unit> { {} }
-internal data class Appearance(val mode: Int = 0, val dynamic: Boolean = false, val accent: Int = 3, val amoled: Boolean = false, val blur: Boolean = false, val keyColor: Int = 0xFF009688.toInt(), val palette: String = "TonalSpot", val spec2025: Boolean = true, val floating: Boolean = true, val material: Boolean = false)
+
+internal fun loadAppearanceFromPrefs(context: android.content.Context): Appearance {
+    val prefs = context.getSharedPreferences("gateway_appearance", android.content.Context.MODE_PRIVATE)
+    return Appearance(
+        mode = prefs.getInt("mode", 0),
+        dynamic = prefs.getBoolean("dynamic", false),
+        accent = prefs.getInt("accent", 0),
+        amoled = prefs.getBoolean("amoled", false),
+        blur = prefs.getBoolean("blur", false),
+        keyColor = prefs.getInt("key_color", DEFAULT_AESTHETIC_KEY_COLOR),
+        palette = prefs.getString("palette", "TonalSpot") ?: "TonalSpot",
+        spec2025 = prefs.getBoolean("spec2025", true),
+        floating = prefs.getBoolean("floating", true),
+        material = prefs.getBoolean("material", false),
+    )
+}
+
+internal data class Appearance(
+    val mode: Int = 0,
+    val dynamic: Boolean = false,
+    val accent: Int = 0,
+    val amoled: Boolean = false,
+    val blur: Boolean = false,
+    val keyColor: Int = DEFAULT_AESTHETIC_KEY_COLOR,
+    val palette: String = "TonalSpot",
+    val spec2025: Boolean = true,
+    val floating: Boolean = true,
+    val material: Boolean = false,
+)
 
 @Composable
 fun AppearanceSettingsButton(embedded: Boolean = false) {

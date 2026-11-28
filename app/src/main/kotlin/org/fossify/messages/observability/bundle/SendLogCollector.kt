@@ -34,16 +34,22 @@ object SendLogCollector {
         try {
             val store = ForwardingHistoryStore(context)
             val records = store.records(2000)
+            val fmt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", java.util.Locale.US)
             root.put("channelOperations", JSONArray().apply {
                 records.forEach { r -> put(JSONObject()
                     .put("recordId", r.recordId).put("workId", r.workId).put("channel", r.channel)
                     .put("subscriptionId", r.subscriptionId).put("status", r.status)
-                    .put("attempts", r.attempts).put("receivedAt", r.receivedAt)
-                    .put("updatedAt", r.updatedAt).put("isTest", r.isTest)
-                    .put("detail", r.detail.replace(Regex("https?://\\S+"), "[URL]")
-                        .replace(Regex("\\d{5,}"), "[REDACTED]"))) }
+                    .put("attempts", r.attempts)
+                    .put("receivedAt", r.receivedAt)
+                    .put("receivedTime", fmt.format(java.util.Date(r.receivedAt)))
+                    .put("updatedAt", r.updatedAt)
+                    .put("updatedTime", fmt.format(java.util.Date(r.updatedAt)))
+                    .put("isTest", r.isTest)
+                    .put("detail", org.fossify.messages.observability.log.RingBufferLogManager.maskSensitiveContent(
+                        r.detail.replace(Regex("https?://\\S+"), "[URL]")
+                    ))) }
             })
-            sections.put("channelOperations", if (records.isEmpty()) "no_retained_records" else "collected")
+            sections.put("channelOperations", if (records.isEmpty()) "no_retained_records" else "collected(${records.size})")
         } catch (e: Exception) {
             sections.put("channelOperations", "collection_failed:${e.javaClass.simpleName}")
         }

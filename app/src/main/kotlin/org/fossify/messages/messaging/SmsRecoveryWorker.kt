@@ -109,9 +109,10 @@ class SmsRecoveryWorker(
         var lastDate = page.date
         var lastId = page.id
         var exhausted = true
-        // 只取 id 列，避免数万条短信时把整表（含正文）加载进内存导致 OOM
+        // 只取已验证入队/已执行/已终态的 work_id，避免 registerQueued 与 WorkManager 入队之间进程死亡导致漏补发
         val forwardedWorkIds by lazy {
-            ForwardingHistoryStore(applicationContext).workIds().toSet() }
+            ForwardingHistoryStore(applicationContext).admittedWorkIds()
+        }
         // P1-A：恢复扫描**不能**只用 "id in localIds" 判重。
         // 降级路径的步骤 3（写 Room）与步骤 4（入队转发）各有独立的预算闸门：步骤 3 成功、步骤 4
         // 被闸门拦掉时，消息已经在 Room 里却**从未入队转发**。此时只用 id 判重会让恢复扫描永远
@@ -342,15 +343,16 @@ class SmsRecoveryWorker(
 
                     val multiConfig = MultiForwardConfig(applicationContext)
                     val rulesConfig = ForwardingRulesConfig(applicationContext)
+                    val allConfiguredInstances = runCatching {
+                        org.fossify.messages.forwarding.repository.ChannelRepository
+                            .getInstance(applicationContext)
+                            .getInstances()
+                    }.getOrElse { multiConfig.channelInstances() }
                     val enabledForwardChannels = buildSet {
                         if (pushPlus.enabled) add(ForwardingChannels.PUSHPLUS)
                         addAll(multiConfig.enabledChannelIds())
-                        runCatching {
-                            org.fossify.messages.forwarding.repository.ChannelRepository
-                                .getInstance(applicationContext)
-                                .getEnabledInstances()
-                                .forEach { add(it.channelType) }
-                        }
+                        allConfiguredInstances.filter { it.enabled && it.hasDispatchConfiguration() }
+                            .forEach { add(it.channelType) }
                     }
                     val snapshotSim = runCatching {
                                 SmsIngressSnapshots(applicationContext).snapshotForWork(uniqueId)
@@ -370,8 +372,11 @@ class SmsRecoveryWorker(
                             // P2-E：与 FULL 路径一样传 resolveContent，否则规则配了自定义模板时，
                     // 恢复补发的正文会退回默认模板（与正常链路不一致）。
                     val ruleDecision = if (rulesConfig.enabled) {
-                        ForwardingRuleEngine(rulesConfig.rules) { date }
-                                        .evaluate(
+                        ForwardingRuleEngine(
+                            rules = rulesConfig.rules,
+                            instancesById = allConfiguredInstances.associateBy { it.id },
+                            clock = { date },
+                        ).evaluate(
                             sender = address,
                             body = body,
                             subscriptionId = subscriptionId,
@@ -576,7 +581,7 @@ class SmsRecoveryWorker(
      */
     private fun readForwardedMessageIds(): Set<Long> {
         return runCatching {
-            ForwardingHistoryStore(applicationContext).workIds()
+            ForwardingHistoryStore(applicationContext).admittedWorkIds()
                 .mapNotNull(::parseSmsWorkId)
                 .toSet()
         }.getOrDefault(emptySet())
@@ -650,8 +655,8 @@ class SmsRecoveryWorker(
     ) {
         runCatching {
             val history = ForwardingHistoryStore(applicationContext)
-            val alreadyMarked = history.records()
-                .any { it.workId == uniqueId || it.workId.startsWith("$uniqueId-") }
+            val alreadyMarked = history.admittedWorkIds()
+                .any { it == uniqueId || it.startsWith("$uniqueId-") }
             if (!alreadyMarked) {
                 history.registerSkipped(
                     workId = uniqueId,

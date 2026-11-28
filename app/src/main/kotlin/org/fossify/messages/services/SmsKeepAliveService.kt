@@ -146,15 +146,11 @@ class SmsKeepAliveService : Service() {
     private fun promoteForeground(text: String) {
         val notification = buildNotification(text)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            try {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
-                )
-            } catch (_: Exception) {
-                startForeground(NOTIFICATION_ID, notification)
-            }
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+            )
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -314,6 +310,8 @@ class SmsKeepAliveService : Service() {
 
         val runtimeVersion = kotlinx.coroutines.flow.MutableStateFlow(0L)
         @Volatile private var running = false
+
+        fun isRunning(): Boolean = running
 
         enum class StartResult {
             DISABLED,

@@ -203,8 +203,14 @@ data class ForwardingRuleDecision(
 
 class ForwardingRuleEngine(
     private val rules: List<ForwardingRule>,
+    private val instancesById: Map<String, ForwardingChannelInstance> = emptyMap(),
     private val clock: () -> Long = { System.currentTimeMillis() }
 ) {
+    constructor(
+        rules: List<ForwardingRule>,
+        clock: () -> Long,
+    ) : this(rules = rules, instancesById = emptyMap(), clock = clock)
+
     fun evaluate(
         sender: String,
         body: String,
@@ -239,6 +245,69 @@ class ForwardingRuleEngine(
         val diagnostics = mutableListOf<String>()
         var ruleNumber = 0
 
+        fun emitTargetOrExpandGroup(
+            ruleId: String,
+            actionId: String,
+            channelType: String,
+            instanceId: String,
+            renderedContent: String,
+            allowSimLabelPrefix: Boolean,
+        ) {
+            val resolvedInstance = instanceId.takeIf(String::isNotBlank)?.let { instancesById[it] }
+            val effectiveChannelType = channelType.ifBlank { resolvedInstance?.channelType.orEmpty() }
+            if (effectiveChannelType == ForwardingChannels.SMS_DIRECT &&
+                ForwardingChannels.SMS_DIRECT !in channelCandidates
+            ) {
+                return
+            }
+            if (resolvedInstance != null && resolvedInstance.channelType == ForwardingChannels.CHANNEL_GROUP) {
+                val mode = resolvedInstance.optString("executionMode", GroupExecutionPolicy.ALL)
+                val memberIds = runCatching {
+                    val arr = JSONObject(resolvedInstance.configJson).optJSONArray("members")
+                    buildList {
+                        if (arr != null) {
+                            for (i in 0 until arr.length()) {
+                                arr.optString(i).trim().takeIf(String::isNotBlank)?.let(::add)
+                            }
+                        }
+                    }
+                }.getOrDefault(emptyList())
+                if (mode == GroupExecutionPolicy.ALL && memberIds.isNotEmpty()) {
+                    for (memberId in memberIds) {
+                        if (memberId == instanceId) continue
+                        val memberInst = instancesById[memberId] ?: continue
+                        if (!memberInst.enabled || memberInst.channelType == ForwardingChannels.CHANNEL_GROUP) continue
+                        if (memberInst.channelType == ForwardingChannels.SMS_DIRECT &&
+                            ForwardingChannels.SMS_DIRECT !in channelCandidates
+                        ) {
+                            continue
+                        }
+                        generatedTargets.add(
+                            ForwardingTarget(
+                                ruleId = ruleId,
+                                actionId = "${actionId}_grp_$memberId",
+                                channelType = memberInst.channelType,
+                                instanceId = memberInst.id,
+                                renderedContent = renderedContent,
+                                allowSimLabelPrefix = allowSimLabelPrefix,
+                            )
+                        )
+                    }
+                    return
+                }
+            }
+            generatedTargets.add(
+                ForwardingTarget(
+                    ruleId = ruleId,
+                    actionId = actionId,
+                    channelType = effectiveChannelType,
+                    instanceId = instanceId,
+                    renderedContent = renderedContent,
+                    allowSimLabelPrefix = allowSimLabelPrefix,
+                )
+            )
+        }
+
         for (rule in activeRules) {
             ruleNumber++
             val prefix = "规则 $ruleNumber"
@@ -252,8 +321,14 @@ class ForwardingRuleEngine(
             val dndActive = if (rule.doNotDisturbEnabled) {
                 isTimeRangeActive(rule.dndStart, rule.dndEnd, rule.dndDays, clock())
             } else if (rule.timeWindowEnabled) {
-                // 兼容老版本的反向时间窗口
-                !isTimeRangeActive(rule.timeStart, rule.timeEnd, rule.activeDays, clock())
+                // 兼容老版本的反向时间窗口（00:00~23:59 全天窗口保留末分钟包含语义）
+                !isTimeRangeActive(
+                    rule.timeStart,
+                    rule.timeEnd,
+                    rule.activeDays,
+                    clock(),
+                    inclusiveEnd = rule.timeEnd.trim() == "23:59",
+                )
             } else {
                 false
             }
@@ -278,23 +353,32 @@ class ForwardingRuleEngine(
             // 5. 生成该规则的靶向动作目标
             if (rule.actions.isNotEmpty()) {
                 val enabledActions = rule.actions.filter { action ->
+                    val effectiveType = action.channelType.ifBlank {
+                        instancesById[action.targetInstanceId]?.channelType.orEmpty()
+                    }
                     action.enabled && (
-                        action.channelType != ForwardingChannels.SMS_DIRECT ||
+                        effectiveType != ForwardingChannels.SMS_DIRECT ||
                             ForwardingChannels.SMS_DIRECT in channelCandidates
                         )
                 }
                 for (action in enabledActions) {
-                    val finalActionBody = applyRegexReplacements(textAfterRuleReplacements, action.regexReplacements)
-                    val rendered = resolveContent(rule, action, finalActionBody)
-                    generatedTargets.add(
-                        ForwardingTarget(
-                            ruleId = rule.id,
-                            actionId = action.id,
-                            channelType = action.channelType,
-                            instanceId = action.targetInstanceId,
-                            renderedContent = rendered,
-                            allowSimLabelPrefix = action.templateMode != RuleTemplateMode.CUSTOM && rule.customTemplate.isBlank()
-                        )
+                    val effectiveType = action.channelType.ifBlank {
+                        instancesById[action.targetInstanceId]?.channelType.orEmpty()
+                    }
+                    val resolvedAction = if (action.channelType.isBlank() && effectiveType.isNotBlank()) {
+                        action.copy(channelType = effectiveType)
+                    } else {
+                        action
+                    }
+                    val finalActionBody = applyRegexReplacements(textAfterRuleReplacements, resolvedAction.regexReplacements)
+                    val rendered = resolveContent(rule, resolvedAction, finalActionBody)
+                    emitTargetOrExpandGroup(
+                        ruleId = rule.id,
+                        actionId = resolvedAction.id,
+                        channelType = effectiveType,
+                        instanceId = resolvedAction.targetInstanceId,
+                        renderedContent = rendered,
+                        allowSimLabelPrefix = resolvedAction.templateMode != RuleTemplateMode.CUSTOM && rule.customTemplate.isBlank(),
                     )
                 }
             } else {
@@ -302,28 +386,30 @@ class ForwardingRuleEngine(
                 val instanceTargets = rule.targetInstanceIds.filter(String::isNotBlank)
                 if (instanceTargets.isNotEmpty()) {
                     instanceTargets.forEach { instId ->
-                        generatedTargets.add(
-                            ForwardingTarget(
-                                ruleId = rule.id,
-                                actionId = "legacy_action_${rule.id}_$instId",
-                                channelType = "",
-                                instanceId = instId,
-                                renderedContent = resolveContent(rule, ForwardingRuleAction(channelType = "", targetInstanceId = instId), textAfterRuleReplacements),
-                                allowSimLabelPrefix = rule.customTemplate.isBlank()
-                            )
+                        val resolvedType = instancesById[instId]?.channelType.orEmpty()
+                        val actionObj = ForwardingRuleAction(channelType = resolvedType, targetInstanceId = instId)
+                        emitTargetOrExpandGroup(
+                            ruleId = rule.id,
+                            actionId = "legacy_action_${rule.id}_$instId",
+                            channelType = resolvedType,
+                            instanceId = instId,
+                            renderedContent = resolveContent(rule, actionObj, textAfterRuleReplacements),
+                            allowSimLabelPrefix = rule.customTemplate.isBlank(),
                         )
                     }
                 } else if (rule.channels.isNotEmpty()) {
                     rule.channels.filter { it in channelCandidates }.forEach { ch ->
-                        generatedTargets.add(
-                            ForwardingTarget(
-                                ruleId = rule.id,
-                                actionId = "legacy_action_${rule.id}_$ch",
-                                channelType = ch,
-                                instanceId = "",
-                                renderedContent = resolveContent(rule, ForwardingRuleAction(channelType = ch, targetInstanceId = ""), textAfterRuleReplacements),
-                                allowSimLabelPrefix = rule.customTemplate.isBlank()
-                            )
+                        emitTargetOrExpandGroup(
+                            ruleId = rule.id,
+                            actionId = "legacy_action_${rule.id}_$ch",
+                            channelType = ch,
+                            instanceId = "",
+                            renderedContent = resolveContent(
+                                rule,
+                                ForwardingRuleAction(channelType = ch, targetInstanceId = ""),
+                                textAfterRuleReplacements,
+                            ),
+                            allowSimLabelPrefix = rule.customTemplate.isBlank(),
                         )
                     }
                 }
@@ -348,13 +434,33 @@ class ForwardingRuleEngine(
             )
         }
 
-        // 去重目标：同一 instanceId 默认不重复投递
+        // 去重目标：同一 instanceId 默认不重复投递（含顺序通道组全部成员已被前序目标覆盖的情况）
         val deduplicatedTargets = buildList {
             val seenInstances = mutableSetOf<String>()
             val seenChannels = mutableSetOf<String>()
             for (target in generatedTargets) {
                 if (target.instanceId.isNotBlank()) {
-                    if (seenInstances.add(target.instanceId)) {
+                    val groupInst = instancesById[target.instanceId]
+                        ?.takeIf { it.channelType == ForwardingChannels.CHANNEL_GROUP }
+                    if (groupInst != null) {
+                        val memberIds = runCatching {
+                            val arr = JSONObject(groupInst.configJson).optJSONArray("members")
+                            buildList {
+                                if (arr != null) {
+                                    for (i in 0 until arr.length()) {
+                                        arr.optString(i).trim().takeIf(String::isNotBlank)?.let(::add)
+                                    }
+                                }
+                            }
+                        }.getOrDefault(emptyList())
+                        if (memberIds.isNotEmpty() && memberIds.any { it in seenInstances }) {
+                            continue
+                        }
+                        if (seenInstances.add(target.instanceId)) {
+                            memberIds.forEach(seenInstances::add)
+                            add(target)
+                        }
+                    } else if (seenInstances.add(target.instanceId)) {
                         add(target)
                     }
                 } else if (target.channelType.isNotBlank()) {
@@ -385,9 +491,7 @@ class ForwardingRuleEngine(
         if (rule.excludeKeywords.any { messageText.contains(it, ignoreCase = true) }) {
             return listOf("命中排除关键词，不转发")
         }
-        if (rule.excludeRegex.isNotBlank() && runCatching {
-                Regex(rule.excludeRegex, RegexOption.IGNORE_CASE).containsMatchIn(messageText)
-            }.getOrDefault(false)) {
+        if (rule.excludeRegex.isNotBlank() && safeContainsRegex(rule.excludeRegex, messageText, ignoreCase = true)) {
             return listOf("命中排除正则表达式，不转发")
         }
         if (rule.conditions.isEmpty()) return listOf(
@@ -396,7 +500,8 @@ class ForwardingRuleEngine(
         val active = rule.conditions.filter { it.enabled }
         if (active.isEmpty()) return listOf("没有启用的匹配条件")
         return listOf("条件关系：${rule.conditionRelation.displayName}") + active.mapIndexed { index, condition ->
-            val validRegex = condition.operator != RuleOperator.REGEX || runCatching { Regex(condition.value) }.isSuccess
+            val validRegex = condition.operator != RuleOperator.REGEX ||
+                (condition.value.length <= MAX_REGEX_PATTERN_LENGTH && runCatching { Regex(condition.value) }.isSuccess)
             val matched = evaluateSingleCondition(
                 if (condition.field == RuleTargetField.SENDER) sender else body,
                 condition.operator, condition.value, condition.ignoreCase
@@ -409,9 +514,7 @@ class ForwardingRuleEngine(
     private fun matchesConditions(rule: ForwardingRule, sender: String, body: String): Boolean {
         val messageText = "$sender\n$body"
         if (rule.excludeKeywords.any { messageText.contains(it, ignoreCase = true) }) return false
-        if (rule.excludeRegex.isNotBlank() && runCatching {
-                Regex(rule.excludeRegex, RegexOption.IGNORE_CASE).containsMatchIn(messageText)
-            }.getOrDefault(false)) {
+        if (rule.excludeRegex.isNotBlank() && safeContainsRegex(rule.excludeRegex, messageText, ignoreCase = true)) {
             return false
         }
 
@@ -440,9 +543,7 @@ class ForwardingRuleEngine(
                 add(rule.includeKeywords.any { messageText.contains(it, ignoreCase = true) })
             }
             if (rule.includeRegex.isNotBlank()) {
-                add(runCatching {
-                    Regex(rule.includeRegex, RegexOption.IGNORE_CASE).containsMatchIn(messageText)
-                }.getOrDefault(false))
+                add(safeContainsRegex(rule.includeRegex, messageText, ignoreCase = true))
             }
         }
         if (positive.isEmpty()) return false
@@ -458,21 +559,41 @@ class ForwardingRuleEngine(
         when (operator) {
             RuleOperator.CONTAINS -> text.contains(value, ignoreCase = ignoreCase)
             RuleOperator.EQUALS -> text.equals(value, ignoreCase = ignoreCase)
-            RuleOperator.REGEX -> {
-                val options = if (ignoreCase) setOf(RegexOption.IGNORE_CASE) else emptySet()
-                Regex(value, options).containsMatchIn(text)
-            }
+            RuleOperator.REGEX -> safeContainsRegex(value, text, ignoreCase = ignoreCase)
         }
     }.getOrDefault(false)
 
+    private fun safeContainsRegex(pattern: String, text: String, ignoreCase: Boolean): Boolean {
+        if (pattern.isBlank() || pattern.length > MAX_REGEX_PATTERN_LENGTH) return false
+        val boundedInput = if (text.length > MAX_REGEX_INPUT_LENGTH) text.substring(0, MAX_REGEX_INPUT_LENGTH) else text
+        return runCatching {
+            val options = if (ignoreCase) setOf(RegexOption.IGNORE_CASE) else emptySet()
+            Regex(pattern, options).containsMatchIn(BoundedCharSequence(boundedInput))
+        }.getOrDefault(false)
+    }
+
     fun applyRegexReplacements(content: String, replacements: List<RegexReplacement>): String {
+        if (replacements.isEmpty() || content.isEmpty()) return content
+        if (content.length > MAX_REGEX_INPUT_LENGTH) return content
         var result = content
         for (rep in replacements) {
-            if (rep.pattern.isBlank()) continue
-            result = runCatching {
-                val options = if (rep.ignoreCase) setOf(RegexOption.IGNORE_CASE) else emptySet()
-                Regex(rep.pattern, options).replace(result, rep.replacement)
-            }.getOrDefault(result)
+            if (rep.pattern.isBlank() || rep.pattern.length > MAX_REGEX_PATTERN_LENGTH) continue
+            if (result.length > MAX_REGEX_INPUT_LENGTH) break
+            val options = if (rep.ignoreCase) setOf(RegexOption.IGNORE_CASE) else emptySet()
+            val regex = runCatching { Regex(rep.pattern, options) }.getOrNull() ?: continue
+            result = try {
+                regex.replace(BoundedCharSequence(result), rep.replacement)
+            } catch (_: IllegalArgumentException) {
+                runCatching {
+                    regex.replace(BoundedCharSequence(result), Regex.escapeReplacement(rep.replacement))
+                }.getOrDefault(result)
+            } catch (_: IndexOutOfBoundsException) {
+                runCatching {
+                    regex.replace(BoundedCharSequence(result), Regex.escapeReplacement(rep.replacement))
+                }.getOrDefault(result)
+            } catch (_: RuntimeException) {
+                result
+            }
         }
         return result
     }
@@ -481,7 +602,8 @@ class ForwardingRuleEngine(
         timeStart: String,
         timeEnd: String,
         activeDays: List<Int>,
-        nowMillis: Long = clock()
+        nowMillis: Long = clock(),
+        inclusiveEnd: Boolean = false,
     ): Boolean = runCatching {
         if (activeDays.isEmpty()) return@runCatching false
         val cal = Calendar.getInstance().apply { timeInMillis = nowMillis }
@@ -502,14 +624,48 @@ class ForwardingRuleEngine(
         val endMinutes = parseMinutes(timeEnd, 23 * 60 + 59)
 
         if (startMinutes <= endMinutes) {
-            activeDays.contains(standardDay) && currentMinutes in startMinutes..endMinutes
+            val inWindow = if (inclusiveEnd) {
+                currentMinutes in startMinutes..endMinutes
+            } else {
+                currentMinutes in startMinutes until endMinutes
+            }
+            activeDays.contains(standardDay) && inWindow
         } else {
             // 跨午夜场景（如周五 22:00 ~ 次日 06:00）：后半夜归属前一自然日的跨夜时段
             val prevDay = if (standardDay == 1) 7 else standardDay - 1
+            val inMorningTail = if (inclusiveEnd) currentMinutes <= endMinutes else currentMinutes < endMinutes
             (currentMinutes >= startMinutes && activeDays.contains(standardDay)) ||
-                (currentMinutes <= endMinutes && activeDays.contains(prevDay))
+                (inMorningTail && activeDays.contains(prevDay))
         }
     }.getOrDefault(false)
+
+    private class RegexStepBudgetExceeded : RuntimeException(null, null, false, false)
+
+    private class BoundedCharSequence(
+        private val delegate: CharSequence,
+        private val counter: IntArray = IntArray(1),
+    ) : CharSequence {
+        override val length: Int
+            get() = delegate.length
+
+        override fun get(index: Int): Char {
+            if (++counter[0] > MAX_REGEX_CHAR_OPS) {
+                throw RegexStepBudgetExceeded()
+            }
+            return delegate[index]
+        }
+
+        override fun subSequence(startIndex: Int, endIndex: Int): CharSequence =
+            BoundedCharSequence(delegate.subSequence(startIndex, endIndex), counter)
+
+        override fun toString(): String = delegate.toString()
+    }
+
+    companion object {
+        private const val MAX_REGEX_PATTERN_LENGTH = 512
+        private const val MAX_REGEX_INPUT_LENGTH = 4_096
+        private const val MAX_REGEX_CHAR_OPS = 200_000
+    }
 
     private fun parseMinutes(timeStr: String, defaultVal: Int): Int = runCatching {
         val parts = timeStr.trim().split(":")
@@ -530,12 +686,25 @@ class ForwardingRuleEngine(
 // ========================================================
 
 class ForwardingRulesConfig internal constructor(
-    context: Context? = null,
+    private val context: Context? = null,
     customPrefs: android.content.SharedPreferences? = null,
 ) {
     constructor(context: Context) : this(context = context, customPrefs = null)
 
     private val prefs = customPrefs ?: context!!.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun resolveInstanceChannelTypes(): Map<String, String> {
+        val ctx = context?.applicationContext ?: return emptyMap()
+        return runCatching {
+            org.fossify.messages.forwarding.repository.ChannelRepository.getInstance(ctx)
+                .getInstances()
+                .associate { it.id to it.channelType }
+        }.getOrElse {
+            runCatching {
+                MultiForwardConfig(ctx).channelInstances().associate { it.id to it.channelType }
+            }.getOrDefault(emptyMap())
+        }
+    }
 
     var enabled: Boolean
         get() = prefs.getBoolean(KEY_ENABLED, false)
@@ -562,10 +731,17 @@ class ForwardingRulesConfig internal constructor(
     fun channelCandidatesForScope(enabledChannels: Set<String>): Set<String> = when (scope) {
         SCOPE_FORWARDING_AND_SMS_DIRECT, SCOPE_ALL -> enabledChannels
         else -> {
+            val instanceTypes = resolveInstanceChannelTypes()
             val hasExplicitRuleSmsDirect = rules.any { rule ->
                 rule.enabled && (
                     ForwardingChannels.SMS_DIRECT in rule.channels ||
-                        rule.actions.any { it.enabled && it.channelType == ForwardingChannels.SMS_DIRECT }
+                        rule.targetInstanceIds.any { instanceTypes[it] == ForwardingChannels.SMS_DIRECT } ||
+                        rule.actions.any {
+                            it.enabled && (
+                                it.channelType == ForwardingChannels.SMS_DIRECT ||
+                                    instanceTypes[it.targetInstanceId] == ForwardingChannels.SMS_DIRECT
+                                )
+                        }
                     )
             }
             if (hasExplicitRuleSmsDirect) enabledChannels else enabledChannels - ForwardingChannels.SMS_DIRECT
@@ -618,6 +794,7 @@ class ForwardingRulesConfig internal constructor(
 
     fun decodeRules(value: String): List<ForwardingRule> = runCatching {
         if (value.isBlank()) return@runCatching emptyList()
+        val instanceTypes = resolveInstanceChannelTypes()
         val array = JSONArray(value)
         buildList {
             for (index in 0 until array.length()) {
@@ -648,7 +825,19 @@ class ForwardingRulesConfig internal constructor(
                     val actionArray = item.optJSONArray("actions")
                     if (actionArray != null) {
                         for (i in 0 until actionArray.length()) {
-                            actionArray.optJSONObject(i)?.let { add(ForwardingRuleAction.fromJson(it)) }
+                            actionArray.optJSONObject(i)?.let { rawJson ->
+                                val parsed = ForwardingRuleAction.fromJson(rawJson)
+                                val hydratedType = parsed.channelType.ifBlank {
+                                    instanceTypes[parsed.targetInstanceId].orEmpty()
+                                }
+                                add(
+                                    if (parsed.channelType.isBlank() && hydratedType.isNotBlank()) {
+                                        parsed.copy(channelType = hydratedType)
+                                    } else {
+                                        parsed
+                                    }
+                                )
+                            }
                         }
                     }
                 }
@@ -694,7 +883,7 @@ class ForwardingRulesConfig internal constructor(
                         targetInstanceIds.forEach { instId ->
                             add(
                                 ForwardingRuleAction(
-                                    channelType = "",
+                                    channelType = instanceTypes[instId].orEmpty(),
                                     targetInstanceId = instId,
                                     enabled = true
                                 )

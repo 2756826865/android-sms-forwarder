@@ -365,7 +365,7 @@ class Release132AllInOneTest {
             context = IncomingMessageContext(
                 sender = "95555",
                 body = "【招行】验证码 456789，勿泄",
-                subscriptionId = 0,
+                subscriptionId = 1,
                 timestamp = 1_700_000_000_000L,
             )
         )

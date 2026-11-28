@@ -59,7 +59,7 @@ import java.io.File
         OutboxTaskEntity::class,
         RecoveryRecordEntity::class
     ],
-    version = 17
+    version = 18
 )
 @TypeConverters(Converters::class)
 abstract class MessagesDatabase : RoomDatabase() {
@@ -160,6 +160,7 @@ abstract class MessagesDatabase : RoomDatabase() {
                 .addMigrations(MIGRATION_14_15)
                 .addMigrations(MIGRATION_15_16)
                 .addMigrations(MIGRATION_16_17)
+                .addMigrations(MIGRATION_17_18)
                 .build()
             // Room 的迁移与 schema 校验发生在首次真正开库时，这里主动开一次，
             // 把异常收敛到 openOrRecover() 的 try/catch 内；否则它会在后续任意一次 DAO
@@ -181,26 +182,42 @@ abstract class MessagesDatabase : RoomDatabase() {
         }
 
         /**
-         * 把损坏的库文件改名保留（**只改名，绝不删除**），为重建空库让出文件名。
+         * 把损坏的库文件移入 `noBackupFilesDir/quarantined_db`（**只转移隔离，绝不静默丢弃**），
+         * 为重建空库让出文件名，同时避免 Android Cloud Backup 上传损坏快照。
          *
          * @return 现场是否已完整移走；false 表示重建空库必然再次失败，调用方应跳过重建。
          */
         private fun quarantineDatabaseFiles(context: Context): Boolean {
             val dir = context.getDatabasePath(DB_NAME).parentFile ?: return false
+            val quarantineDir = File(context.noBackupFilesDir, "quarantined_db").apply { mkdirs() }
             val stamp = System.currentTimeMillis()
             var allMoved = true
             listOf(DB_NAME, "$DB_NAME-wal", "$DB_NAME-shm").forEach { name ->
                 val file = File(dir, name)
                 if (!file.exists()) return@forEach
-                val target = File(dir, "$name.corrupt-$stamp")
-                if (file.renameTo(target)) {
-                    Log.w(TAG, "已保留损坏现场：${target.name}")
+                val target = File(quarantineDir, "$name.corrupt-$stamp")
+                val moved = file.renameTo(target) || runCatching {
+                    file.copyTo(target, overwrite = true)
+                    file.delete()
+                }.getOrDefault(false)
+                if (moved) {
+                    Log.w(TAG, "已隔离损坏现场：${target.name}")
                 } else {
-                    Log.w(TAG, "无法重命名 $name，重建空库必然再次失败")
+                    Log.w(TAG, "无法隔离 $name，重建空库必然再次失败")
                     allMoved = false
                 }
             }
-            pruneQuarantinedFiles(dir)
+            // Migrate any legacy .corrupt-* files left in databases/ into no_backup/quarantined_db.
+            dir.listFiles()?.filter { it.name.contains(".corrupt-") }?.forEach { legacy ->
+                val target = File(quarantineDir, legacy.name)
+                if (!legacy.renameTo(target)) {
+                    runCatching {
+                        legacy.copyTo(target, overwrite = true)
+                        legacy.delete()
+                    }
+                }
+            }
+            pruneQuarantinedFiles(quarantineDir)
             return allMoved
         }
 
@@ -409,6 +426,62 @@ abstract class MessagesDatabase : RoomDatabase() {
                     "CREATE INDEX IF NOT EXISTS `index_messages_type_date` " +
                         "ON `messages` (`type`, `date`)"
                 )
+            }
+        }
+
+        val MIGRATION_17_18 = object : Migration(17, 18) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.apply {
+                    execSQL(
+                        "CREATE TABLE IF NOT EXISTS `messages_new` (" +
+                            "`id` INTEGER NOT NULL, " +
+                            "`body` TEXT NOT NULL, " +
+                            "`type` INTEGER NOT NULL, " +
+                            "`status` INTEGER NOT NULL, " +
+                            "`participants` TEXT NOT NULL, " +
+                            "`date` INTEGER NOT NULL, " +
+                            "`read` INTEGER NOT NULL, " +
+                            "`thread_id` INTEGER NOT NULL, " +
+                            "`is_mms` INTEGER NOT NULL, " +
+                            "`attachment` TEXT, " +
+                            "`sender_phone_number` TEXT NOT NULL, " +
+                            "`sender_name` TEXT NOT NULL, " +
+                            "`sender_photo_uri` TEXT NOT NULL, " +
+                            "`subscription_id` INTEGER NOT NULL, " +
+                            "`is_scheduled` INTEGER NOT NULL, " +
+                            "PRIMARY KEY(`id`, `is_mms`))"
+                    )
+                    execSQL(
+                        "INSERT OR IGNORE INTO `messages_new` (" +
+                            "`id`, `body`, `type`, `status`, `participants`, `date`, `read`, " +
+                            "`thread_id`, `is_mms`, `attachment`, `sender_phone_number`, " +
+                            "`sender_name`, `sender_photo_uri`, `subscription_id`, `is_scheduled`) " +
+                            "SELECT `id`, `body`, `type`, `status`, `participants`, `date`, `read`, " +
+                            "`thread_id`, `is_mms`, `attachment`, `sender_phone_number`, " +
+                            "`sender_name`, `sender_photo_uri`, `subscription_id`, `is_scheduled` " +
+                            "FROM `messages`"
+                    )
+                    execSQL(
+                        "CREATE TABLE IF NOT EXISTS `recycle_bin_messages_new` (" +
+                            "`id` INTEGER NOT NULL, " +
+                            "`deleted_ts` INTEGER NOT NULL, " +
+                            "`is_mms` INTEGER NOT NULL DEFAULT 0, " +
+                            "PRIMARY KEY(`id`, `is_mms`))"
+                    )
+                    execSQL(
+                        "INSERT OR IGNORE INTO `recycle_bin_messages_new` (`id`, `deleted_ts`, `is_mms`) " +
+                            "SELECT `id`, `deleted_ts`, " +
+                            "COALESCE((SELECT `m`.`is_mms` FROM `messages` AS `m` WHERE `m`.`id` = `recycle_bin_messages`.`id` LIMIT 1), 0) " +
+                            "FROM `recycle_bin_messages`"
+                    )
+                    execSQL("DROP TABLE `messages`")
+                    execSQL("ALTER TABLE `messages_new` RENAME TO `messages`")
+                    execSQL("CREATE INDEX IF NOT EXISTS `index_messages_thread_id_date` ON `messages` (`thread_id`, `date`)")
+                    execSQL("CREATE INDEX IF NOT EXISTS `index_messages_type_date` ON `messages` (`type`, `date`)")
+                    execSQL("DROP TABLE `recycle_bin_messages`")
+                    execSQL("ALTER TABLE `recycle_bin_messages_new` RENAME TO `recycle_bin_messages`")
+                    execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_recycle_bin_messages_id_is_mms` ON `recycle_bin_messages` (`id`, `is_mms`)")
+                }
             }
         }
     }

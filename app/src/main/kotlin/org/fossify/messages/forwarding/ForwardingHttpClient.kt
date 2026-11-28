@@ -26,7 +26,32 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal object ForwardingHttpClient {
 
     private class WireSubmissionState {
+        val connectAttempted = AtomicBoolean(false)
+        val connectionReused = AtomicBoolean(false)
         val wireStarted = AtomicBoolean(false)
+        val responseStarted = AtomicBoolean(false)
+    }
+
+    private fun isSafeReusedOrRefusedFailure(e: IOException, state: WireSubmissionState): Boolean {
+        if (!state.wireStarted.get()) return true
+        // HTTP/2 REFUSED_STREAM guarantees server did not process the stream (RFC 9113 §8.7).
+        if (e is okhttp3.internal.http2.StreamResetException &&
+            e.errorCode == okhttp3.internal.http2.ErrorCode.REFUSED_STREAM
+        ) {
+            return true
+        }
+        if (e.javaClass.simpleName == "StreamResetException" &&
+            e.message?.contains("REFUSED_STREAM", ignoreCase = true) == true
+        ) {
+            return true
+        }
+        // Stale keep-alive socket from pool closed by peer/NAT before any response header arrived.
+        if (state.connectionReused.get() && !state.responseStarted.get() &&
+            (e is java.io.EOFException || e is java.net.SocketException)
+        ) {
+            return true
+        }
+        return false
     }
 
     private val pool = ConnectionPool(8, 45, TimeUnit.SECONDS)
@@ -48,6 +73,21 @@ internal object ForwardingHttpClient {
         .eventListenerFactory { call ->
             val state = call.request().tag(WireSubmissionState::class.java)
             object : EventListener() {
+                override fun connectStart(
+                    call: Call,
+                    inetSocketAddress: java.net.InetSocketAddress,
+                    proxy: java.net.Proxy,
+                ) {
+                    state?.connectAttempted?.set(true)
+                    state?.connectionReused?.set(false)
+                }
+
+                override fun connectionAcquired(call: Call, connection: okhttp3.Connection) {
+                    if (state?.connectAttempted?.get() == false) {
+                        state.connectionReused.set(true)
+                    }
+                }
+
                 override fun requestHeadersEnd(call: Call, request: Request) {
                     if (request.body == null) {
                         state?.wireStarted?.set(true)
@@ -60,6 +100,7 @@ internal object ForwardingHttpClient {
 
                 override fun responseHeadersStart(call: Call) {
                     state?.wireStarted?.set(true)
+                    state?.responseStarted?.set(true)
                 }
             }
         }
@@ -117,7 +158,7 @@ internal object ForwardingHttpClient {
                 )
             }
         } catch (e: IOException) {
-            if (!wireState.wireStarted.get() && e !is PreSubmitNetworkFailure) {
+            if (isSafeReusedOrRefusedFailure(e, wireState) && e !is PreSubmitNetworkFailure) {
                 throw PreSubmitNetworkFailure(e)
             }
             throw e

@@ -263,6 +263,7 @@ object RemoteControlReceiptForwarder {
                     SOURCE_TELEGRAM -> inst.channelType == org.fossify.messages.forwarding.ForwardingChannels.TELEGRAM
                     SOURCE_WEBSOCKET -> inst.channelType == org.fossify.messages.forwarding.ForwardingChannels.WEBSOCKET
                     SOURCE_EMAIL -> inst.channelType == org.fossify.messages.forwarding.ForwardingChannels.EMAIL
+                    SOURCE_MQTT, "mqtt" -> inst.channelType == org.fossify.messages.forwarding.ForwardingChannels.MQTT
                     else -> false
                 }
             }

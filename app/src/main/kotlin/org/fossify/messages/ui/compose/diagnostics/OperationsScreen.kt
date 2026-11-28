@@ -89,6 +89,7 @@ fun OperationsScreen(viewModel: DiagnosticsViewModel, initialSection: String? = 
     onNestedChanged: (Boolean) -> Unit = {}) {
     var section by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
     var overlayOpen by remember { mutableStateOf(false) }
+    var showForwardSettingsDialog by remember { mutableStateOf(false) }
     androidx.compose.runtime.LaunchedEffect(section, overlayOpen) { onNestedChanged(section != null || overlayOpen) }
     androidx.compose.runtime.DisposableEffect(Unit) { onDispose { onNestedChanged(false) } }
     androidx.compose.runtime.LaunchedEffect(navigationRequest) {
@@ -98,6 +99,11 @@ fun OperationsScreen(viewModel: DiagnosticsViewModel, initialSection: String? = 
     val settingsContext = LocalContext.current
     val uiState by viewModel.uiState.collectAsState()
     val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", LocalConfiguration.current.locales[0])
+    if (showForwardSettingsDialog) {
+        org.fossify.messages.ui.compose.forwarding.ForwardSettingsDialog(
+            onDismiss = { showForwardSettingsDialog = false }
+        )
+    }
     if (section == "帮助与反馈") {
         DeveloperHelpPage(onBack = { section = null })
         return
@@ -109,11 +115,18 @@ fun OperationsScreen(viewModel: DiagnosticsViewModel, initialSection: String? = 
         return
     }
     if (section == null) {
+        val handleOpen: (String) -> Unit = { target ->
+            when (target) {
+                "完整设置" -> openSupportDestination(settingsContext, "app:settings")
+                "转发与双卡总设置" -> showForwardSettingsDialog = true
+                else -> section = target
+            }
+        }
         if (org.fossify.messages.ui.compose.theme.LocalAppearance.current.material) MaterialSettingsHome(
-            onOpen = { if (it == "完整设置") openSupportDestination(settingsContext, "app:settings") else section = it },
+            onOpen = handleOpen,
             onOverlayChanged = { overlayOpen = it })
         else KsuSettingsHome(
-            onOpen = { if (it == "完整设置") openSupportDestination(settingsContext, "app:settings") else section = it },
+            onOpen = handleOpen,
             onOverlayChanged = { overlayOpen = it })
         return
     }
@@ -157,6 +170,7 @@ fun OperationsContent(
     val scope = rememberCoroutineScope()
     var showReportDialog by remember { mutableStateOf(false) }
     var plainReportText by remember { mutableStateOf("") }
+    var reportBusy by remember { mutableStateOf(false) }
     var showAllLogs by remember { mutableStateOf(false) }
     val isDark = org.fossify.messages.ui.compose.ksu.isInDarkTheme()
     val primaryTextColor = MaterialTheme.colorScheme.onSurface
@@ -679,18 +693,38 @@ fun OperationsContent(
 
                         // 查看明文弹窗
                         OutlinedButton(
+                            enabled = !reportBusy,
                             onClick = {
+                                if (reportBusy) return@OutlinedButton
+                                reportBusy = true
                                 scope.launch {
-                                    val plain = DiagnosticBundleGenerator.generateBundle(context, encryptWithKeyStore = false)
-                                    plainReportText = plain.bundleContent
-                                    showReportDialog = true
+                                    try {
+                                        runCatching {
+                                            DiagnosticBundleGenerator.generateBundle(context, encryptWithKeyStore = false)
+                                        }.onSuccess { plain ->
+                                            plainReportText = plain.bundleContent
+                                            showReportDialog = true
+                                        }.onFailure { err ->
+                                            if (err is kotlinx.coroutines.CancellationException) throw err
+                                            Toast.makeText(context, "生成体检报告失败，请稍后重试", Toast.LENGTH_SHORT).show()
+                                        }
+                                    } finally {
+                                        reportBusy = false
+                                    }
                                 }
                             },
                             modifier = Modifier.weight(1f).height(42.dp),
                             shape = RoundedCornerShape(16.dp),
                             border = BorderStroke(1.dp, if (isDark) DarkOutline else OutlineSoft)
                         ) {
-                            Text("🔍 全屏查看报告", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = primaryTextColor, maxLines = 1, softWrap = false)
+                            Text(
+                                if (reportBusy) "⏳ 生成中…" else "🔍 全屏查看报告",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = primaryTextColor,
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
                     }
                 }
@@ -808,6 +842,13 @@ fun OperationsContent(
 
     // 明文体检报告弹窗
     if (showReportDialog) {
+        val previewReportText = remember(plainReportText) {
+            if (plainReportText.length > 12_000) {
+                plainReportText.take(12_000) + "\n…（预览仅展示前 12,000 字）"
+            } else {
+                plainReportText
+            }
+        }
         AlertDialog(
             shape = androidx.compose.foundation.shape.RoundedCornerShape(22.dp),
             containerColor = androidx.compose.material3.MaterialTheme.colorScheme.surface,
@@ -821,7 +862,7 @@ fun OperationsContent(
             text = {
                 Column(modifier = Modifier.height(380.dp).verticalScroll(rememberScrollState())) {
                     Text(
-                        text = plainReportText,
+                        text = previewReportText,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,
                         lineHeight = 16.sp
@@ -831,10 +872,25 @@ fun OperationsContent(
             confirmButton = {
                 Button(
                     onClick = {
-                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        clipboard.setPrimaryClip(ClipData.newPlainText("SMS_Plain_Report", plainReportText))
-                        Toast.makeText(context, "明文体检报告已复制！", Toast.LENGTH_SHORT).show()
-                        showReportDialog = false
+                        val maxClipChars = 250_000
+                        val truncated = plainReportText.length > maxClipChars
+                        val clipText = if (truncated) {
+                            plainReportText.take(maxClipChars) + "\n/* 报告超过剪贴板上限，已复制前 25 万字；完整内容请点击导出文件 */"
+                        } else {
+                            plainReportText
+                        }
+                        runCatching {
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            clipboard.setPrimaryClip(ClipData.newPlainText("SMS_Plain_Report", clipText))
+                            Toast.makeText(
+                                context,
+                                if (truncated) "报告超过剪贴板上限，已复制前 25 万字；完整内容请点击导出文件" else "明文体检报告已复制！",
+                                if (truncated) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
+                            ).show()
+                            showReportDialog = false
+                        }.onFailure {
+                            Toast.makeText(context, "报告超过剪贴板上限，完整内容请点击导出或分享文件", Toast.LENGTH_LONG).show()
+                        }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = BrandGreen),
                     shape = RoundedCornerShape(12.dp)

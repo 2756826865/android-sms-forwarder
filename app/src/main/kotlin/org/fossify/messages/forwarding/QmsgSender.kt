@@ -11,12 +11,18 @@ internal object QmsgSender {
         ForwardingUrlPolicy.requireAllowed(endpoint, false)
         val connection = URL(endpoint).openConnection() as HttpURLConnection
         return connection.withDisconnect {
+            instanceFollowRedirects = false
             requestMethod = "POST"
             connectTimeout = 10_000
             readTimeout = 12_000
             doOutput = true
             setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
             setRequestProperty("Accept", "application/json")
+            try {
+                connect()
+            } catch (e: java.io.IOException) {
+                throw PreSubmitNetworkFailure(e)
+            }
             outputStream.bufferedWriter(StandardCharsets.UTF_8).use {
                 it.write(QmsgProtocol.formBody(message))
             }

@@ -28,6 +28,8 @@ class CallStateReceiver : BroadcastReceiver() {
 
         val stateStr = intent.getStringExtra(TelephonyManager.EXTRA_STATE) ?: return
         val incomingNumber = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER).orEmpty()
+        val hasCallLogPermission = context.checkSelfPermission(android.Manifest.permission.READ_CALL_LOG) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
         val subId =
             org.fossify.messages.messaging.ReceivingSubscriptionReader.read(context, intent)
                 .confirmedSubscriptionId ?: -1
@@ -57,7 +59,10 @@ class CallStateReceiver : BroadcastReceiver() {
                         (rememberedSubId >= 0 && subId >= 0 && rememberedSubId != subId)
                 val effectiveSubId = if (identityConflict) -1 else rememberedSubId.takeIf { it >= 0 } ?: subId
                 val alreadyPushedRinging = existingRingStart > 0L && prefs.getBoolean(KEY_RINGING_PUSHED, false)
-                val shouldPushRingingNow = callConfig.notifyOnRinging && num.isNotBlank() && !alreadyPushedRinging
+                // On Android 9+, when READ_CALL_LOG is ungranted, Android never delivers a second RINGING
+                // broadcast with EXTRA_INCOMING_NUMBER — allow immediate fallback to UNKNOWN_CALLER_LABEL.
+                val ringDisplayNum = num.ifBlank { if (!hasCallLogPermission) UNKNOWN_CALLER_LABEL else "" }
+                val shouldPushRingingNow = callConfig.notifyOnRinging && ringDisplayNum.isNotBlank() && !alreadyPushedRinging
                 val ringTimestamp = existingRingStart.takeIf { it > 0L } ?: now
                 prefs.edit()
                     .putBoolean("receiving_conflict", identityConflict)
@@ -75,7 +80,7 @@ class CallStateReceiver : BroadcastReceiver() {
                         try {
                             dispatchCallNotification(
                                 context = appContext,
-                                callerNumber = num,
+                                callerNumber = ringDisplayNum,
                                 isMissed = false,
                                 isRinging = true,
                                 durationSeconds = 0L,
@@ -105,7 +110,10 @@ class CallStateReceiver : BroadcastReceiver() {
                 val ringStart = prefs.getLong(KEY_RING_START, 0L)
                 val isAnswered = prefs.getBoolean(KEY_ANSWERED, false)
                 val callStart = prefs.getLong(KEY_CALL_START, 0L)
-                val number = incomingNumber.ifBlank { prefs.getString(KEY_LAST_NUMBER, "").orEmpty() }
+                val rawNumber = incomingNumber.ifBlank { prefs.getString(KEY_LAST_NUMBER, "").orEmpty() }
+                val number = rawNumber.ifBlank {
+                    if (ringStart > 0L && !hasCallLogPermission) UNKNOWN_CALLER_LABEL else ""
+                }
                 val identityConflict = prefs.getBoolean("receiving_conflict", false)
                 val receivingSubId =
                     if (identityConflict) -1
@@ -122,6 +130,7 @@ class CallStateReceiver : BroadcastReceiver() {
                         try {
                             val confirmedCallSub =
                                 if (identityConflict) -1
+                                else if (number == UNKNOWN_CALLER_LABEL) receivingSubId
                                 else
                                     org.fossify.messages.messaging.ReceivingCallIdentity.resolve(
                                         appContext,
@@ -135,7 +144,10 @@ class CallStateReceiver : BroadcastReceiver() {
 
                             // “仅未接来电”开启时，若能从通话记录确认为用户主动拒接（REJECTED_TYPE），则忽略不转发
                             if (wasMissed) {
-                                if (callConfig.missedCallOnly && isRejectedInCallLog(appContext, number, ringStart)) {
+                                if (callConfig.missedCallOnly &&
+                                    number != UNKNOWN_CALLER_LABEL &&
+                                    isRejectedInCallLog(appContext, number, ringStart)
+                                ) {
                                     return@launch
                                 }
                                 dispatchCallNotification(
@@ -177,7 +189,7 @@ class CallStateReceiver : BroadcastReceiver() {
         isRinging: Boolean = false,
     ) {
         if (org.fossify.messages.forwarding.ForwardingPauseController.isPaused(context)) return
-        val contactName = runCatching {
+        val contactName = if (callerNumber == UNKNOWN_CALLER_LABEL) null else runCatching {
             context.getNameAndPhotoFromPhoneNumber(callerNumber).name
         }.getOrNull()?.takeIf { it.isNotBlank() && it != callerNumber }
 
@@ -219,7 +231,7 @@ class CallStateReceiver : BroadcastReceiver() {
             isMissed -> "未接来电"
             else -> "通话结束"
         }
-        val body = callConfig.customTemplate.takeIf(String::isNotBlank)?.let { template ->
+        val rawBody = callConfig.customTemplate.takeIf(String::isNotBlank)?.let { template ->
             template
                 .replace("[type]", callTypeLabel)
                 .replace("[number]", callerNumber)
@@ -230,6 +242,22 @@ class CallStateReceiver : BroadcastReceiver() {
                 .replace("[sim]", simDesc)
                 .replace("[receiver]", receiverNumber)
         } ?: defaultBody
+        val body = if (multiConfig.enablePrivacyMask) {
+            org.fossify.messages.forwarding.PrivacyDataMasker.mask(
+                content = rawBody,
+                maskVerificationCode = false,
+            )
+        } else {
+            rawBody
+        }
+        val dispatchSender = if (multiConfig.enablePrivacyMask) {
+            org.fossify.messages.forwarding.PrivacyDataMasker.mask(
+                content = contactDisplay,
+                maskVerificationCode = false,
+            )
+        } else {
+            callerNumber
+        }
         val uniqueId = if (isRinging) "call-ring-${System.currentTimeMillis()}" else "call-${System.currentTimeMillis()}"
         val allEnabledInstances = ChannelRepository.getInstance(context)
             .getEnabledInstances()
@@ -242,7 +270,7 @@ class CallStateReceiver : BroadcastReceiver() {
                 .forEach { instance ->
                     MultiChannelForwardWorker.enqueueSingle(
                         context = context,
-                        sender = callerNumber,
+                        sender = dispatchSender,
                         body = body,
                         receivedAt = timestamp,
                         subscriptionId = subId,
@@ -262,7 +290,7 @@ class CallStateReceiver : BroadcastReceiver() {
             nonSmsInstances.forEach { instance ->
                 MultiChannelForwardWorker.enqueueSingle(
                     context = context,
-                    sender = callerNumber,
+                    sender = dispatchSender,
                     body = body,
                     receivedAt = timestamp,
                     subscriptionId = subId,
@@ -284,7 +312,7 @@ class CallStateReceiver : BroadcastReceiver() {
                 .forEach { target ->
                     MultiChannelForwardWorker.enqueueSingle(
                         context = context,
-                        sender = callerNumber,
+                        sender = dispatchSender,
                         body = body,
                         receivedAt = timestamp,
                         subscriptionId = subId,
@@ -327,6 +355,7 @@ class CallStateReceiver : BroadcastReceiver() {
 
     companion object {
         private const val PREFS_TRANSIENT = "call_state_transient"
+        private const val UNKNOWN_CALLER_LABEL = "未知号码"
         private const val KEY_LAST_NUMBER = "last_number"
         private const val KEY_RECEIVING_SUB = "receiving_subscription"
         private const val KEY_RING_START = "ring_start"

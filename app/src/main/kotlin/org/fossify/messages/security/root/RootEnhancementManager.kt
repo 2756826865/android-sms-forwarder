@@ -31,24 +31,27 @@ object RootEnhancementManager {
         val details: List<Pair<String, Boolean>>
     )
 
-    fun getStandardFixCommands(packageName: String): List<Pair<String, String>> = listOf(
-        "绑定默认短信角色 (SMS Role)" to "cmd role add-role-holder --user current android.app.role.SMS $packageName",
-        "切换底层短信路由 (Settings)" to "settings put secure sms_default_application $packageName",
-        "放行短信写入权限 (WRITE_SMS)" to "appops set $packageName WRITE_SMS allow",
-        "放行短信接收广播 (RECEIVE_SMS)" to "appops set $packageName RECEIVE_SMS allow",
-        "放行短信发送权限 (SEND_SMS)" to "appops set $packageName SEND_SMS allow",
-        "放行后台执行权限 (RUN_ANY_IN_BACKGROUND)" to "appops set $packageName RUN_ANY_IN_BACKGROUND allow",
+    internal fun currentUserId(): Int =
+        runCatching { (android.os.Process.myUid() / 100000).coerceAtLeast(0) }.getOrDefault(0)
+
+    fun getStandardFixCommands(packageName: String, userId: Int = currentUserId()): List<Pair<String, String>> = listOf(
+        "绑定默认短信角色 (SMS Role)" to "cmd role add-role-holder --user $userId android.app.role.SMS $packageName",
+        "切换底层短信路由 (Settings)" to "settings put --user $userId secure sms_default_application $packageName",
+        "放行短信写入权限 (WRITE_SMS)" to "appops set --user $userId $packageName WRITE_SMS allow",
+        "放行短信接收广播 (RECEIVE_SMS)" to "appops set --user $userId $packageName RECEIVE_SMS allow",
+        "放行短信发送权限 (SEND_SMS)" to "appops set --user $userId $packageName SEND_SMS allow",
+        "放行后台执行权限 (RUN_ANY_IN_BACKGROUND)" to "appops set --user $userId $packageName RUN_ANY_IN_BACKGROUND allow",
         "加入系统电池白名单" to "dumpsys deviceidle whitelist +$packageName"
     )
 
     /** Fixed read-back commands; command acceptance alone does not prove a setting took effect. */
-    fun verificationCommand(index: Int, packageName: String): String = when (index) {
-        0 -> "cmd role get-role-holders --user current android.app.role.SMS"
-        1 -> "settings get secure sms_default_application"
-        2 -> "appops get $packageName WRITE_SMS"
-        3 -> "appops get $packageName RECEIVE_SMS"
-        4 -> "appops get $packageName SEND_SMS"
-        5 -> "appops get $packageName RUN_ANY_IN_BACKGROUND"
+    fun verificationCommand(index: Int, packageName: String, userId: Int = currentUserId()): String = when (index) {
+        0 -> "cmd role get-role-holders --user $userId android.app.role.SMS"
+        1 -> "settings get --user $userId secure sms_default_application"
+        2 -> "appops get --user $userId $packageName WRITE_SMS"
+        3 -> "appops get --user $userId $packageName RECEIVE_SMS"
+        4 -> "appops get --user $userId $packageName SEND_SMS"
+        5 -> "appops get --user $userId $packageName RUN_ANY_IN_BACKGROUND"
         6 -> "dumpsys deviceidle whitelist"
         else -> error("Unknown fixed action")
     }
@@ -91,18 +94,19 @@ object RootEnhancementManager {
         if (!status.granted) return@withContext DiagnosticReport(status, emptyList())
 
         val packageName = context.packageName
+        val userId = currentUserId()
         val commands = listOf(
-            "默认短信角色" to "cmd role get-role-holders --user current android.app.role.SMS",
-            "底层短信路由" to "settings get secure sms_default_application",
-            "短信写入权限" to "appops get $packageName WRITE_SMS",
-            "短信接收权限" to "appops get $packageName RECEIVE_SMS",
-            "短信发送权限" to "appops get $packageName SEND_SMS",
-            "后台运行权限" to "appops get $packageName RUN_ANY_IN_BACKGROUND",
+            "默认短信角色" to "cmd role get-role-holders --user $userId android.app.role.SMS",
+            "底层短信路由" to "settings get --user $userId secure sms_default_application",
+            "短信写入权限" to "appops get --user $userId $packageName WRITE_SMS",
+            "短信接收权限" to "appops get --user $userId $packageName RECEIVE_SMS",
+            "短信发送权限" to "appops get --user $userId $packageName SEND_SMS",
+            "后台运行权限" to "appops get --user $userId $packageName RUN_ANY_IN_BACKGROUND",
             "电池白名单" to "dumpsys deviceidle whitelist"
         )
         val lines = buildList {
             add("设备：${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE}")
-            add("应用：$packageName")
+            add("应用：$packageName (user=$userId)")
             add("品牌适配建议：${brandGuidance()}")
             commands.forEach { (label, command) ->
                 val result = runFixedCommand(command, timeoutSeconds = 10)
@@ -120,11 +124,12 @@ object RootEnhancementManager {
 
     suspend fun applyRootFix(context: Context): FixResult = withContext(Dispatchers.IO) {
         val packageName = context.packageName
-        val commands = getStandardFixCommands(packageName)
+        val userId = currentUserId()
+        val commands = getStandardFixCommands(packageName, userId)
         val details = commands.mapIndexed { index, (label, command) ->
             val result = runFixedCommand(command, timeoutSeconds = 10)
             val verified = if (result?.exitCode == 0) {
-                runFixedCommand(verificationCommand(index, packageName), timeoutSeconds = 10)
+                runFixedCommand(verificationCommand(index, packageName, userId), timeoutSeconds = 10)
             } else null
             label to (verified?.exitCode == 0 && verificationMatches(index, packageName, verified.output))
         }
@@ -136,7 +141,7 @@ object RootEnhancementManager {
     suspend fun restoreSmsReadAccess(context: Context): Boolean = withContext(Dispatchers.IO) {
         val packageName = context.packageName
         require(Regex("[A-Za-z0-9_.]+").matches(packageName))
-        val user = android.os.Process.myUid() / 100000
+        val user = currentUserId()
         runFixedCommand("pm grant --user $user $packageName android.permission.READ_SMS", 10)
         runFixedCommand("appops set --user $user $packageName READ_SMS allow", 10)
         context.checkSelfPermission(android.Manifest.permission.READ_SMS) ==

@@ -29,14 +29,17 @@ object DiagnosticBundleGenerator {
 
     suspend fun generateBundle(
         context: Context,
-        encryptWithKeyStore: Boolean = true
+        encryptWithKeyStore: Boolean = false
     ): DiagnosticBundleResult = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
+        val timeFmt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", java.util.Locale.US)
         val db = context.getMessagesDB()
 
         val root = JSONObject().apply {
-            put("bundleVersion", "1.2.0")
+            put("bundleVersion", "1.3.3")
+            put("format", if (encryptWithKeyStore) "keystore_encrypted" else "plain_text_json")
             put("generatedAt", now)
+            put("generatedTime", timeFmt.format(java.util.Date(now)))
         }
 
         // Read-only checks: never request permissions, change roles or send test messages.
@@ -129,14 +132,117 @@ object DiagnosticBundleGenerator {
         }
         root.put("outboxStatus", outboxObj)
 
-        // 5. 内存环形日志 (最近 100 条脱敏日志)
-        val logs = RingBufferLogManager.getRecentLogs(100)
+        // 4b. 网关运行态与功能开关快照（不含任何 Token/密码明文）
+        runCatching {
+            val mf = org.fossify.messages.forwarding.MultiForwardConfig(context)
+            val channelRepo = org.fossify.messages.forwarding.repository.ChannelRepository.getInstance(context)
+            val ruleRepo = org.fossify.messages.forwarding.repository.RuleRepository.getInstance(context)
+            val remoteRepo = org.fossify.messages.remote.repository.RemoteSourceRepository.getInstance(context)
+            val instances = channelRepo.instancesFlow.value.filter { !it.id.startsWith("catalog:") }
+            val rules = ruleRepo.rulesFlow.value
+            val sources = remoteRepo.sourcesFlow.value
+            root.put("gatewayState", JSONObject().apply {
+                put("keepAliveServiceEnabled", mf.keepAliveServiceEnabled)
+                put("keepAliveObservedStatus", org.fossify.messages.services.SmsKeepAliveService.observedStatus(context))
+                put("notificationListenerEnabled", org.fossify.messages.services.NotificationForwardListenerService.isNotificationAccessGranted(context))
+                put("forwardingPaused", org.fossify.messages.forwarding.ForwardingPauseController.isPaused(context))
+                put("channelCount", instances.size)
+                put("enabledChannelCount", instances.count { it.enabled })
+                put("channels", JSONArray().apply {
+                    instances.forEach { inst ->
+                        put(JSONObject()
+                            .put("id", inst.id)
+                            .put("type", inst.channelType)
+                            .put("name", inst.name)
+                            .put("enabled", inst.enabled)
+                            .put("configured", inst.hasDispatchConfiguration()))
+                    }
+                })
+                put("rulesEnabled", ruleRepo.isRulesEnabled())
+                put("rulesScope", ruleRepo.getScope())
+                put("ruleCount", rules.size)
+                put("lastRuleDecision", RingBufferLogManager.maskSensitiveContent(ruleRepo.getLastDecision()))
+                put("remoteSourceCount", sources.size)
+                put("remoteSources", JSONArray().apply {
+                    sources.forEach { src ->
+                        put(JSONObject()
+                            .put("id", src.id)
+                            .put("type", src.type.name)
+                            .put("enabled", src.enabled)
+                            .put("state", src.connectionState.name))
+                    }
+                })
+                put("localHttpApiRunning", org.fossify.messages.remote.LocalHttpApiServer.isRunning())
+                put("burstProtectionEnabled", mf.burstProtectionEnabled)
+                put("networkFailoverSmsDirectEnabled", mf.smsDirectNetworkFailoverEnabled)
+                put("keepNumberActiveCount", org.fossify.messages.messaging.KeepNumberScheduler.getRules(context).count { it.enabled })
+            })
+        }.onFailure { collectionError("gatewayState", it) }
+
+        // 5. 内存环形日志 (全量 1000 条时间顺序脱敏日志，包含线程与异常详情)
+        val logs = RingBufferLogManager.getAllLogsChronological(1000)
         val logsArr = JSONArray()
         logs.forEach { log ->
-            logsArr.put(JSONObject().put("timestamp", log.timestamp)
-                .put("level", log.level.name).put("tag", log.tag).put("message", log.message))
+            logsArr.put(JSONObject()
+                .put("timestamp", log.timestamp)
+                .put("time", timeFmt.format(java.util.Date(log.timestamp)))
+                .put("level", log.level.name)
+                .put("thread", log.threadName)
+                .put("tag", log.tag)
+                .put("message", log.message)
+                .apply {
+                    if (!log.throwableDetails.isNullOrBlank()) {
+                        put("throwable", log.throwableDetails)
+                    }
+                })
         }
         root.put("recentLogs", logsArr)
+
+        // 5b. 当前应用进程自身系统 Logcat 缓冲（免权限读取本 PID 最近 500 行底层日志，脱敏输出）
+        val processLogcatArr = JSONArray()
+        runCatching {
+            val pid = android.os.Process.myPid().toString()
+            val proc = ProcessBuilder("logcat", "-d", "--pid=$pid", "-v", "threadtime", "-t", "500")
+                .redirectErrorStream(true)
+                .start()
+            val ring = ArrayDeque<String>(500)
+            val ringLock = Any()
+            val readerThread = Thread({
+                runCatching {
+                    proc.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                        var scanned = 0
+                        while (scanned < 8_000) {
+                            val line = reader.readLine() ?: break
+                            scanned++
+                            if (line.contains("Unrecognized Option", ignoreCase = true)) continue
+                            synchronized(ringLock) {
+                                if (ring.size >= 500) ring.removeFirst()
+                                ring.addLast(line)
+                            }
+                        }
+                    }
+                }
+            }, "diag-logcat-reader").apply {
+                isDaemon = true
+                start()
+            }
+            try {
+                val finished = proc.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)
+                if (!finished) {
+                    proc.destroyForcibly()
+                }
+                readerThread.join(500L)
+            } finally {
+                if (proc.isAlive) {
+                    proc.destroyForcibly()
+                }
+            }
+            val recentLines = synchronized(ringLock) { ring.toList() }
+            recentLines.forEach { line ->
+                processLogcatArr.put(RingBufferLogManager.maskSensitiveContent(line))
+            }
+        }.onFailure { collectionError("processLogcat", it) }
+        root.put("processLogcat", processLogcatArr)
 
         // 6. 安全审计事件 (脱敏摘要)
         val securityEvents = SecurityAuditManager.getRecentAuditEvents(30)

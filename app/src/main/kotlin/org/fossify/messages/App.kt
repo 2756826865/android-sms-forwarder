@@ -82,6 +82,10 @@ class App : FossifyApp() {
 
         ensureBackgroundThread {
             rescheduleAllScheduledMessages()
+            org.fossify.messages.receivers.ScheduledMessageReceiver.cancelInFlightAlarms(this@App)
+            if (org.fossify.messages.forwarding.BurstFloodProtector.hasPendingItems(this@App)) {
+                org.fossify.messages.forwarding.BurstFloodProtector.scheduleImmediateFlushWork(this@App)
+            }
             kotlinx.coroutines.runBlocking {
                 RecoveryEngine.runRecoveryScan(this@App, RecoveryTriggerSource.STARTUP)
             }

@@ -30,7 +30,7 @@ class AutoReplyWorker(context: Context, params: WorkerParameters) : Worker(conte
                 AutoReplyRule.SIM_1 -> SubscriptionResolver.MODE_SIM1
                 AutoReplyRule.SIM_2 -> SubscriptionResolver.MODE_SIM2
                 else -> SubscriptionResolver.MODE_DEFAULT
-            }, allowFallback = false))
+            }, allowFallback = rule.simScope !in setOf(AutoReplyRule.SIM_1, AutoReplyRule.SIM_2)))
         if (!resolved.isSuccessful || resolved.resolvedSubscriptionId != sub) {
             AutoReplyHistoryStore.record(applicationContext, rule.name, target, text, "失败", "指定发送 SIM 卡不可用")
             return Result.failure()

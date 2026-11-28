@@ -9,6 +9,9 @@ internal object BackupUiSettings {
     fun export(context: Context): JSONObject {
         val config = context.config
         return JSONObject()
+            .put("useGatewayDeveloperUi", config.useGatewayDeveloperUi)
+            .put("showVerificationCodePopup", config.showVerificationCodePopup)
+            .put("blockUnknownNumbers", config.blockUnknownNumbers)
             .put("hideFromRecentTasks", config.hideFromRecentTasks)
             .put("showHomeBottomNavigation", config.showHomeBottomNavigation)
             .put("enableLiveIsland", config.enableLiveIsland)
@@ -40,6 +43,9 @@ internal object BackupUiSettings {
             .apply { if (config.hasLowBatteryInstanceSelection) put("lowBatteryChannelInstanceIds", JSONArray(config.lowBatteryChannelInstanceIds.toList())) }
     }
     fun validate(json: JSONObject) {
+        if (json.has("useGatewayDeveloperUi")) require(json.get("useGatewayDeveloperUi") is Boolean)
+        if (json.has("showVerificationCodePopup")) require(json.get("showVerificationCodePopup") is Boolean)
+        if (json.has("blockUnknownNumbers")) require(json.get("blockUnknownNumbers") is Boolean)
         if (json.has("hideFromRecentTasks")) require(json.get("hideFromRecentTasks") is Boolean)
         if (json.has("showHomeBottomNavigation")) require(json.get("showHomeBottomNavigation") is Boolean)
         if (json.has("enableLiveIsland")) require(json.get("enableLiveIsland") is Boolean)
@@ -57,16 +63,25 @@ internal object BackupUiSettings {
         if (json.has("enableSimHealthAlert")) require(json.get("enableSimHealthAlert") is Boolean)
         if (json.has("autoCleanExpiredOtpDays")) {
             require(json.get("autoCleanExpiredOtpDays") is Int)
-            require(json.getInt("autoCleanExpiredOtpDays") in 0..365)
+            require(json.getInt("autoCleanExpiredOtpDays") in 0..90)
         }
         if (json.has("shadowOperationTrackingEnabled")) require(json.get("shadowOperationTrackingEnabled") is Boolean)
         if (json.has("smsSendOperationShadowEnabled")) require(json.get("smsSendOperationShadowEnabled") is Boolean)
         if (json.has("homeListDensity")) require(json.get("homeListDensity") is Int)
-        if (json.has("lockScreenVisibilitySetting")) require(json.get("lockScreenVisibilitySetting") is Int)
-        if (json.has("bulkSendDelaySeconds")) require(json.get("bulkSendDelaySeconds") is Int)
+        if (json.has("lockScreenVisibilitySetting")) {
+            require(json.get("lockScreenVisibilitySetting") is Int)
+            require(json.getInt("lockScreenVisibilitySetting") in 0..2)
+        }
+        if (json.has("bulkSendDelaySeconds")) {
+            require(json.get("bulkSendDelaySeconds") is Int)
+            require(json.getInt("bulkSendDelaySeconds") in 0..60)
+        }
         if (json.has("lowBatteryThreshold")) require(json.get("lowBatteryThreshold") is Int)
         if (json.has("lowBatteryDeviceName")) require(json.get("lowBatteryDeviceName") is String)
-        if (json.has("mmsFileSizeLimit")) require(json.get("mmsFileSizeLimit") is Number)
+        if (json.has("mmsFileSizeLimit")) {
+            val limit = json.get("mmsFileSizeLimit")
+            require((limit is Int || limit is Long) && limit.toLong() >= 0L)
+        }
         if (json.has("homeListDensity")) require(json.getInt("homeListDensity") in listOf(4, 6, 8, 10))
         if (json.has("lowBatteryThreshold")) require(json.getInt("lowBatteryThreshold") in 5..50)
         if (json.has("blockedKeywords")) json.getJSONArray("blockedKeywords").let { a -> for (i in 0 until a.length()) require(a.get(i) is String) }
@@ -78,6 +93,9 @@ internal object BackupUiSettings {
     fun restore(context: Context, json: JSONObject) {
         validate(json)
         val config = context.config
+        if (json.has("useGatewayDeveloperUi")) config.useGatewayDeveloperUi = json.getBoolean("useGatewayDeveloperUi")
+        if (json.has("showVerificationCodePopup")) config.showVerificationCodePopup = json.getBoolean("showVerificationCodePopup")
+        if (json.has("blockUnknownNumbers")) config.blockUnknownNumbers = json.getBoolean("blockUnknownNumbers")
         if (json.has("hideFromRecentTasks")) RecentTasksVisibility.setHidden(context, json.getBoolean("hideFromRecentTasks"))
         if (json.has("showHomeBottomNavigation")) config.showHomeBottomNavigation = json.getBoolean("showHomeBottomNavigation")
         if (json.has("enableLiveIsland")) config.enableLiveIsland = json.getBoolean("enableLiveIsland")

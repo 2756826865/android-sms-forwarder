@@ -3,6 +3,9 @@ package org.fossify.messages.remote
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.NetworkCapabilities
 import android.util.Log
 import androidx.core.content.ContextCompat
 import org.fossify.messages.autofill.VerificationCodeExtractor
@@ -26,6 +29,7 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -43,9 +47,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Strict Security & Carrier Billing Invariants:
  * 1. Disabled by default (`localHttpApiEnabled = false`).
  * 2. Refuses to start unless a non-trivial Bearer Token (>= 8 chars) is configured; verifies token with constant-time
- *    `MessageDigest.isEqual` on EVERY request.
+ *    SHA-256 `MessageDigest.isEqual` BEFORE reading request body on EVERY request.
  * 3. Accepts connections ONLY from loopback, RFC1918 private LAN (`10/8`, `172.16/12`, `192.168/16`), Tailscale/WireGuard
- *    CGNAT (`100.64.0.0/10` on non-cellular interfaces), or IPv6 loopback/link-local/ULA (`fc00::/7`).
+ *    CGNAT (`100.64.0.0/10` on non-cellular interfaces), or IPv6 loopback/link-local/ULA (`fc00::/7`), blocking all
+ *    cellular interfaces (including 464XLAT `v4-*`, Unisoc `seth_w*`, `ccmni*`, `rmnet*`, and `TRANSPORT_CELLULAR`).
  * 4. `POST /api/sms/send` enforces sliding-window rate limits (max 10/min, 40/hour) + [SmsDirectBillingPolicy.isSelfNumber]
  *    loop guard + outbound echo guard so misconfigured scripts can never cause runaway SMS billing!
  */
@@ -55,6 +60,7 @@ object LocalHttpApiServer {
     private const val MAX_SEND_PER_HOUR = 40
     private const val MAX_HEADER_BYTES = 8_192
     private const val MAX_BODY_BYTES = 65_536
+    private const val REQUEST_DEADLINE_MS = 8_000L
 
     internal data class ParsedHttpRequest(
         val method: String,
@@ -63,6 +69,11 @@ object LocalHttpApiServer {
         val bodyText: String,
         val errorStatus: Int = 0,
         val errorMessage: String = "",
+    )
+
+    internal data class ParsedHttpHeaderPhase(
+        val request: ParsedHttpRequest,
+        val contentLength: Int,
     )
 
     private val running = AtomicBoolean(false)
@@ -106,27 +117,32 @@ object LocalHttpApiServer {
         serverSocket = null
     }
 
-    internal fun isAllowedPeerAddress(addr: InetAddress?): Boolean {
-        if (addr == null) return false
+    private fun unwrapIpv4Mapped(addr: InetAddress): InetAddress {
         if (addr is Inet6Address) {
             val raw = addr.address
-            // Unwrap IPv4-mapped IPv6 ::ffff:a.b.c.d so IPv4 private/public checks cannot be bypassed
             val isIpv4Mapped = raw.size == 16 &&
                 (0 until 10).all { raw[it] == 0.toByte() } &&
                 raw[10] == 0xFF.toByte() &&
                 raw[11] == 0xFF.toByte()
             if (isIpv4Mapped) {
-                val ipv4 = runCatching { InetAddress.getByAddress(raw.copyOfRange(12, 16)) }.getOrNull()
-                return isAllowedPeerAddress(ipv4)
+                return runCatching { InetAddress.getByAddress(raw.copyOfRange(12, 16)) }.getOrDefault(addr)
             }
-            if (addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isSiteLocalAddress) return true
-            val firstByte = raw[0].toInt() and 0xFF
+        }
+        return addr
+    }
+
+    internal fun isAllowedPeerAddress(addr: InetAddress?): Boolean {
+        if (addr == null) return false
+        val unwrapped = unwrapIpv4Mapped(addr)
+        if (unwrapped is Inet6Address) {
+            if (unwrapped.isLoopbackAddress || unwrapped.isLinkLocalAddress || unwrapped.isSiteLocalAddress) return true
+            val firstByte = unwrapped.address[0].toInt() and 0xFF
             // IPv6 Unique Local Address fc00::/7
             return (firstByte and 0xFE) == 0xFC
         }
-        if (addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress) return true
-        if (addr is Inet4Address) {
-            val b = addr.address
+        if (unwrapped.isLoopbackAddress || unwrapped.isSiteLocalAddress || unwrapped.isLinkLocalAddress) return true
+        if (unwrapped is Inet4Address) {
+            val b = unwrapped.address
             val b0 = b[0].toInt() and 0xFF
             val b1 = b[1].toInt() and 0xFF
             // Tailscale / WireGuard CGNAT 100.64.0.0/10
@@ -135,18 +151,64 @@ object LocalHttpApiServer {
         return false
     }
 
-    private fun isCellularLocalInterface(localAddr: InetAddress?): Boolean {
+    internal fun isCellularInterfaceName(rawName: String): Boolean {
+        val name = rawName.trim().lowercase()
+        if (name.isEmpty()) return false
+        return name.startsWith("v4-") ||
+            name.startsWith("seth_w") ||
+            name.startsWith("ccmni") ||
+            name.startsWith("rmnet") ||
+            name.startsWith("pdp") ||
+            name.startsWith("wwan") ||
+            name.startsWith("clat") ||
+            name.startsWith("ril") ||
+            name.startsWith("ims")
+    }
+
+    private fun linkPropertiesMatch(lp: LinkProperties, targetAddr: InetAddress, ifaceName: String): Boolean {
+        val lpIface = lp.interfaceName?.trim().orEmpty()
+        if (lpIface.isNotEmpty() && (
+                (ifaceName.isNotEmpty() && lpIface.equals(ifaceName, ignoreCase = true)) ||
+                    (isCellularInterfaceName(lpIface) && lp.linkAddresses.any { unwrapIpv4Mapped(it.address) == targetAddr })
+                )
+        ) {
+            return true
+        }
+        if (lp.linkAddresses.any { unwrapIpv4Mapped(it.address) == targetAddr }) {
+            return true
+        }
+        val stacked = runCatching {
+            (lp.javaClass.getMethod("getStackedLinks").invoke(lp) as? Iterable<*>)
+                ?.filterIsInstance<LinkProperties>()
+                .orEmpty()
+        }.getOrDefault(emptyList())
+        return stacked.any { linkPropertiesMatch(it, targetAddr, ifaceName) }
+    }
+
+    private fun isCellularLocalInterface(context: Context?, localAddr: InetAddress?): Boolean {
         if (localAddr == null || localAddr.isLoopbackAddress) return false
+        val normalizedAddr = unwrapIpv4Mapped(localAddr)
+        if (normalizedAddr.isLoopbackAddress) return false
         val ifaceName = runCatching {
-            NetworkInterface.getByInetAddress(localAddr)?.name?.lowercase().orEmpty()
+            (NetworkInterface.getByInetAddress(normalizedAddr) ?: NetworkInterface.getByInetAddress(localAddr))
+                ?.name?.lowercase().orEmpty()
         }.getOrDefault("")
-        if (ifaceName.isEmpty()) return false
-        return ifaceName.startsWith("rmnet") ||
-            ifaceName.startsWith("ccmni") ||
-            ifaceName.startsWith("pdp") ||
-            ifaceName.startsWith("wwan") ||
-            ifaceName.startsWith("clat") ||
-            ifaceName.startsWith("ril")
+        if (isCellularInterfaceName(ifaceName)) return true
+
+        val cm = runCatching { context?.getSystemService(ConnectivityManager::class.java) }.getOrNull()
+        if (cm != null) {
+            val isCellularTransport = runCatching {
+                @Suppress("DEPRECATION")
+                cm.allNetworks.any { net ->
+                    val caps = cm.getNetworkCapabilities(net) ?: return@any false
+                    if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return@any false
+                    val lp = cm.getLinkProperties(net) ?: return@any false
+                    linkPropertiesMatch(lp, normalizedAddr, ifaceName)
+                }
+            }.getOrDefault(false)
+            if (isCellularTransport) return true
+        }
+        return false
     }
 
     internal fun verifyBearerToken(expectedToken: String, authHeader: String?, headerToken: String?): Boolean {
@@ -158,29 +220,57 @@ object LocalHttpApiServer {
             !headerToken.isNullOrBlank() -> headerToken.trim()
             else -> return false
         }
-        return MessageDigest.isEqual(
-            cleanExpected.toByteArray(StandardCharsets.UTF_8),
-            candidate.toByteArray(StandardCharsets.UTF_8)
-        )
+        if (candidate.isEmpty()) return false
+        val sha256 = MessageDigest.getInstance("SHA-256")
+        val expectedDigest = sha256.digest(cleanExpected.toByteArray(StandardCharsets.UTF_8))
+        val candidateDigest = MessageDigest.getInstance("SHA-256")
+            .digest(candidate.toByteArray(StandardCharsets.UTF_8))
+        return MessageDigest.isEqual(expectedDigest, candidateDigest)
     }
 
-    /**
-     * Reads HTTP/1.1 request line + headers + exact UTF-8 byte body (`Content-Length` is in bytes, NOT UTF-16 chars!).
-     */
-    internal fun readHttpRequest(rawInput: InputStream): ParsedHttpRequest? {
-        val input = if (rawInput is BufferedInputStream) rawInput else BufferedInputStream(rawInput, 8192)
+    private fun applyRemainingSocketTimeout(sock: Socket?, deadlineNano: Long): Boolean {
+        val remainingNs = deadlineNano - System.nanoTime()
+        if (remainingNs <= 0L) return false
+        if (sock != null) {
+            val remainingMs = TimeUnit.NANOSECONDS.toMillis(remainingNs).coerceIn(1L, REQUEST_DEADLINE_MS).toInt()
+            sock.soTimeout = remainingMs
+        }
+        return true
+    }
+
+    internal fun readHttpHeaders(
+        input: BufferedInputStream,
+        deadlineNano: Long,
+        sock: Socket? = null,
+    ): ParsedHttpHeaderPhase? {
         val headerBuf = ByteArrayOutputStream(512)
         var state = 0 // 0=init, 1=\r, 2=\r\n, 3=\r\n\r
         var prevLf = false
         while (true) {
-            val b = input.read()
+            if (!applyRemainingSocketTimeout(sock, deadlineNano)) {
+                return ParsedHttpHeaderPhase(
+                    ParsedHttpRequest("", "", emptyMap(), "", 408, "Request timeout"),
+                    0
+                )
+            }
+            val b = try {
+                input.read()
+            } catch (_: SocketTimeoutException) {
+                return ParsedHttpHeaderPhase(
+                    ParsedHttpRequest("", "", emptyMap(), "", 408, "Request timeout"),
+                    0
+                )
+            }
             if (b < 0) {
                 if (headerBuf.size() == 0) return null
                 break
             }
             headerBuf.write(b)
             if (headerBuf.size() > MAX_HEADER_BYTES) {
-                return ParsedHttpRequest("", "", emptyMap(), "", 431, "Request headers too large")
+                return ParsedHttpHeaderPhase(
+                    ParsedHttpRequest("", "", emptyMap(), "", 431, "Request headers too large"),
+                    0
+                )
             }
             when (b) {
                 '\r'.code -> state = if (state == 2) 3 else 1
@@ -199,7 +289,10 @@ object LocalHttpApiServer {
         if (requestLine.isEmpty()) return null
         val parts = requestLine.split(' ').filter(String::isNotEmpty)
         if (parts.size < 2) {
-            return ParsedHttpRequest("", "", emptyMap(), "", 400, "Malformed request line")
+            return ParsedHttpHeaderPhase(
+                ParsedHttpRequest("", "", emptyMap(), "", 400, "Malformed request line"),
+                0
+            )
         }
         val method = parts[0].uppercase()
         val fullTarget = parts[1]
@@ -208,44 +301,107 @@ object LocalHttpApiServer {
             val line = lines[i]
             if (line.isEmpty()) break
             val sep = line.indexOf(':')
-            if (sep > 0) {
-                val k = line.substring(0, sep).trim().lowercase()
-                val v = line.substring(sep + 1).trim()
-                headers[k] = v
+            if (sep <= 0) {
+                return ParsedHttpHeaderPhase(
+                    ParsedHttpRequest(method, fullTarget, headers, "", 400, "Malformed header line"),
+                    0
+                )
             }
+            val k = line.substring(0, sep).trim().lowercase()
+            val v = line.substring(sep + 1).trim()
+            if ((k == "content-length" || k == "transfer-encoding") && headers.containsKey(k)) {
+                return ParsedHttpHeaderPhase(
+                    ParsedHttpRequest(method, fullTarget, headers, "", 400, "Duplicate $k header"),
+                    0
+                )
+            }
+            headers[k] = v
         }
 
-        val transferEncoding = headers["transfer-encoding"].orEmpty().lowercase()
-        if (transferEncoding.contains("chunked")) {
-            return ParsedHttpRequest(method, fullTarget, headers, "", 411, "Chunked transfer-encoding not supported; send Content-Length")
-        }
-
+        val hasTransferEncoding = headers.containsKey("transfer-encoding")
         val contentLengthHeader = headers["content-length"]
+        if (hasTransferEncoding && contentLengthHeader != null) {
+            return ParsedHttpHeaderPhase(
+                ParsedHttpRequest(method, fullTarget, headers, "", 400, "Conflicting Transfer-Encoding and Content-Length"),
+                0
+            )
+        }
+        val transferEncoding = headers["transfer-encoding"].orEmpty().lowercase()
+        if (transferEncoding.isNotBlank()) {
+            val code = if (transferEncoding.contains("chunked")) 411 else 400
+            return ParsedHttpHeaderPhase(
+                ParsedHttpRequest(method, fullTarget, headers, "", code, "Transfer-Encoding not supported; send Content-Length"),
+                0
+            )
+        }
+
         val contentLength = if (contentLengthHeader == null) {
             0
         } else {
             val parsed = contentLengthHeader.toIntOrNull()
-                ?: return ParsedHttpRequest(method, fullTarget, headers, "", 400, "Invalid Content-Length")
-            if (parsed < 0) return ParsedHttpRequest(method, fullTarget, headers, "", 400, "Invalid Content-Length")
-            if (parsed > MAX_BODY_BYTES) return ParsedHttpRequest(method, fullTarget, headers, "", 413, "Payload too large")
+                ?: return ParsedHttpHeaderPhase(
+                    ParsedHttpRequest(method, fullTarget, headers, "", 400, "Invalid Content-Length"),
+                    0
+                )
+            if (parsed < 0) {
+                return ParsedHttpHeaderPhase(
+                    ParsedHttpRequest(method, fullTarget, headers, "", 400, "Invalid Content-Length"),
+                    0
+                )
+            }
+            if (parsed > MAX_BODY_BYTES) {
+                return ParsedHttpHeaderPhase(
+                    ParsedHttpRequest(method, fullTarget, headers, "", 413, "Payload too large"),
+                    0
+                )
+            }
             parsed
         }
 
-        val bodyText = if (contentLength > 0) {
-            val bodyBytes = ByteArray(contentLength)
-            var readTotal = 0
-            while (readTotal < contentLength) {
-                val n = input.read(bodyBytes, readTotal, contentLength - readTotal)
-                if (n < 0) {
-                    return ParsedHttpRequest(method, fullTarget, headers, "", 400, "Incomplete request body")
-                }
-                readTotal += n
+        return ParsedHttpHeaderPhase(
+            ParsedHttpRequest(method, fullTarget, headers, ""),
+            contentLength
+        )
+    }
+
+    internal fun readHttpBody(
+        input: BufferedInputStream,
+        headerRequest: ParsedHttpRequest,
+        contentLength: Int,
+        deadlineNano: Long,
+        sock: Socket? = null,
+    ): ParsedHttpRequest {
+        if (contentLength <= 0) return headerRequest
+        val bodyBytes = ByteArray(contentLength)
+        var readTotal = 0
+        while (readTotal < contentLength) {
+            if (!applyRemainingSocketTimeout(sock, deadlineNano)) {
+                return headerRequest.copy(errorStatus = 408, errorMessage = "Request body timeout")
             }
-            String(bodyBytes, StandardCharsets.UTF_8)
-        } else {
-            ""
+            val n = try {
+                input.read(bodyBytes, readTotal, contentLength - readTotal)
+            } catch (_: SocketTimeoutException) {
+                return headerRequest.copy(errorStatus = 408, errorMessage = "Request body timeout")
+            }
+            if (n < 0) {
+                return headerRequest.copy(errorStatus = 400, errorMessage = "Incomplete request body")
+            }
+            readTotal += n
         }
-        return ParsedHttpRequest(method, fullTarget, headers, bodyText)
+        return headerRequest.copy(bodyText = String(bodyBytes, StandardCharsets.UTF_8))
+    }
+
+    /**
+     * Reads HTTP/1.1 request line + headers + exact UTF-8 byte body (`Content-Length` is in bytes, NOT UTF-16 chars!).
+     */
+    internal fun readHttpRequest(rawInput: InputStream, timeoutMs: Long = REQUEST_DEADLINE_MS): ParsedHttpRequest? {
+        val input = if (rawInput is BufferedInputStream) rawInput else BufferedInputStream(rawInput, 8192)
+        val deadlineNano = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(1L))
+        val headerPhase = readHttpHeaders(input, deadlineNano, null) ?: return null
+        if (headerPhase.request.errorStatus != 0 || headerPhase.contentLength <= 0) {
+            return headerPhase.request
+        }
+        return readHttpBody(input, headerPhase.request, headerPhase.contentLength, deadlineNano, null)
     }
 
     private fun startInternal(appContext: Context, port: Int) {
@@ -264,7 +420,7 @@ object LocalHttpApiServer {
                     } catch (_: Exception) {
                         break
                     }
-                    if (!isAllowedPeerAddress(client.inetAddress) || isCellularLocalInterface(client.localAddress)) {
+                    if (!isAllowedPeerAddress(client.inetAddress) || isCellularLocalInterface(appContext, client.localAddress)) {
                         runCatching { client.close() }
                         continue
                     }
@@ -290,19 +446,32 @@ object LocalHttpApiServer {
 
     private fun handleClient(context: Context, socket: Socket) {
         socket.use { sock ->
-            sock.soTimeout = 8_000
-            if (!isAllowedPeerAddress(sock.inetAddress) || isCellularLocalInterface(sock.localAddress)) {
+            val deadlineNano = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(REQUEST_DEADLINE_MS)
+            sock.soTimeout = REQUEST_DEADLINE_MS.toInt()
+            if (!isAllowedPeerAddress(sock.inetAddress) || isCellularLocalInterface(context, sock.localAddress)) {
                 writeJson(sock, 403, JSONObject().put("ok", false).put("error", "LAN/Tailscale private network only"))
                 return
             }
-            val parsed = runCatching { readHttpRequest(sock.getInputStream()) }.getOrNull() ?: return
-            if (parsed.errorStatus != 0) {
-                writeJson(sock, parsed.errorStatus, JSONObject().put("ok", false).put("error", parsed.errorMessage))
+            val bufferedIn = runCatching { BufferedInputStream(sock.getInputStream(), 8192) }.getOrNull() ?: return
+            val headerPhase = runCatching { readHttpHeaders(bufferedIn, deadlineNano, sock) }.getOrNull() ?: return
+            val headerReq = headerPhase.request
+            if (headerReq.errorStatus != 0) {
+                writeJson(sock, headerReq.errorStatus, JSONObject().put("ok", false).put("error", headerReq.errorMessage))
                 return
             }
+
+            // Authenticate BEFORE reading request body to prevent unauthenticated Slowloris body holds
             val expectedToken = MultiForwardConfig(context).localHttpApiToken()
-            if (!verifyBearerToken(expectedToken, parsed.headers["authorization"], parsed.headers["x-api-token"])) {
+            if (!verifyBearerToken(expectedToken, headerReq.headers["authorization"], headerReq.headers["x-api-token"])) {
                 writeJson(sock, 401, JSONObject().put("ok", false).put("error", "Unauthorized"))
+                return
+            }
+
+            val parsed = runCatching {
+                readHttpBody(bufferedIn, headerReq, headerPhase.contentLength, deadlineNano, sock)
+            }.getOrNull() ?: return
+            if (parsed.errorStatus != 0) {
+                writeJson(sock, parsed.errorStatus, JSONObject().put("ok", false).put("error", parsed.errorMessage))
                 return
             }
 
@@ -361,11 +530,12 @@ object LocalHttpApiServer {
         val rawTo = json.optString("to", json.optString("phone")).trim()
         val to = rawTo.replace(" ", "").replace("-", "")
         val content = json.optString("content", json.optString("text")).trim()
-        val simSlot = json.optInt("sim", 0) // 1 = SIM1, 2 = SIM2, 0 = default
+        val simSlot = if (json.has("simSlot")) json.optInt("simSlot", 0) else json.optInt("sim", 0) // 1 = SIM1, 2 = SIM2, 0 = default
+        val asciiDigitCount = to.count { it in '0'..'9' }
         val validPhone = to.length in 3..24 &&
-            to.all { it.isDigit() || it == '+' } &&
-            to.indexOf('+', startIndex = 1) == -1 &&
-            to.any { it.isDigit() }
+            asciiDigitCount >= 3 &&
+            to.all { (it in '0'..'9') || it == '+' } &&
+            to.indexOf('+', startIndex = 1) == -1
         if (!validPhone || content.isBlank() || content.length > 500) {
             writeJson(sock, 400, JSONObject().put("ok", false).put("error", "Invalid recipient or content"))
             return
@@ -457,6 +627,7 @@ object LocalHttpApiServer {
             401 -> "Unauthorized"
             403 -> "Forbidden"
             404 -> "Not Found"
+            408 -> "Request Timeout"
             411 -> "Length Required"
             413 -> "Payload Too Large"
             429 -> "Too Many Requests"

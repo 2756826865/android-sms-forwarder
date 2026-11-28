@@ -173,6 +173,8 @@ private fun syncLinkedDingTalkSource(context: Context, channel: ForwardingChanne
         if (existing != null) repository.deleteSource(sourceId)
         return
     }
+    val parsedUsers = splitAccessList(channel.optString("authorizedUsers"))
+    val parsedGroups = splitAccessList(channel.optString("authorizedGroups"))
     repository.saveSource(
         (existing ?: RemoteSourceInstance(
             id = sourceId,
@@ -187,9 +189,9 @@ private fun syncLinkedDingTalkSource(context: Context, channel: ForwardingChanne
                 else -> existing.connectionState
             },
             customCommandPrefix = channel.optString("customCommandPrefix"),
-            whitelistEnabled = channel.optBoolean("whitelistEnabled", existing?.whitelistEnabled ?: false),
-            authorizedUsers = splitAccessList(channel.optString("authorizedUsers")),
-            authorizedGroups = splitAccessList(channel.optString("authorizedGroups")),
+            whitelistEnabled = channel.optBoolean("whitelistEnabled", existing?.whitelistEnabled ?: false) && parsedUsers.isNotEmpty(),
+            authorizedUsers = parsedUsers,
+            authorizedGroups = parsedGroups,
             requireMention = existing?.requireMention ?: true,
             configJson = JSONObject()
                 .put("clientId", clientId)
@@ -203,6 +205,52 @@ private fun syncLinkedDingTalkSource(context: Context, channel: ForwardingChanne
 private fun deleteLinkedDingTalkSource(context: Context, channel: ForwardingChannelInstance) {
     if (channel.channelType == ForwardingChannels.DINGTALK) {
         RemoteSourceRepository.getInstance(context).deleteSource(linkedDingTalkSourceId(channel.id))
+    }
+}
+
+private fun pruneDeletedChannelReferences(context: Context, deletedInstanceId: String) {
+    val callCfg = org.fossify.messages.forwarding.CallForwardConfig(context)
+    if (callCfg.hasChannelSelection && deletedInstanceId in callCfg.channelInstanceIds) {
+        callCfg.channelInstanceIds = callCfg.channelInstanceIds - deletedInstanceId
+    }
+
+    val hbCfg = org.fossify.messages.forwarding.HeartbeatConfig(context)
+    if (hbCfg.hasChannelSelection && deletedInstanceId in hbCfg.channelInstanceIds) {
+        hbCfg.channelInstanceIds = hbCfg.channelInstanceIds - deletedInstanceId
+    }
+
+    val notifCfg = org.fossify.messages.forwarding.NotificationForwardConfig(context)
+    if (deletedInstanceId in notifCfg.channelInstanceIds) {
+        notifCfg.channelInstanceIds = notifCfg.channelInstanceIds - deletedInstanceId
+    }
+    val routes = notifCfg.appRoutes
+    if (routes.any { deletedInstanceId in it.channelInstanceIds }) {
+        notifCfg.appRoutes = routes.map { route ->
+            if (deletedInstanceId in route.channelInstanceIds) {
+                route.copy(channelInstanceIds = route.channelInstanceIds - deletedInstanceId)
+            } else {
+                route
+            }
+        }
+    }
+
+    val appCfg = org.fossify.messages.helpers.Config.newInstance(context)
+    if (appCfg.hasLowBatteryInstanceSelection && deletedInstanceId in appCfg.lowBatteryChannelInstanceIds) {
+        appCfg.lowBatteryChannelInstanceIds = appCfg.lowBatteryChannelInstanceIds - deletedInstanceId
+    }
+
+    val fallbackConfig = org.fossify.messages.forwarding.ForwardingFallbackConfig(context)
+    fallbackConfig.set(deletedInstanceId, "")
+    val fallbackPrefs = context.getSharedPreferences("forwarding_fallback", Context.MODE_PRIVATE)
+    fallbackPrefs.all.forEach { (primaryId, targetId) ->
+        if (primaryId == deletedInstanceId || targetId == deletedInstanceId) {
+            fallbackConfig.set(primaryId, "")
+        }
+    }
+
+    val receiptCfg = org.fossify.messages.remote.RemoteControlReceiptConfig(context)
+    if (deletedInstanceId in receiptCfg.channels) {
+        receiptCfg.channels = receiptCfg.channels - deletedInstanceId
     }
 }
 
@@ -375,7 +423,7 @@ fun getInstanceSummary(instance: ForwardingChannelInstance): String {
             val hasStream = instance.optString("clientId").isNotBlank() &&
                 instance.optString("clientSecret").isNotBlank() &&
                 (!instance.optBoolean("whitelistEnabled", false) ||
-                    instance.optString("authorizedUsers").isNotBlank())
+                    splitAccessList(instance.optString("authorizedUsers")).isNotEmpty())
             when {
                 hasWebhook && hasStream -> "双向已配置 · 推送 + Stream"
                 hasWebhook -> "仅短信推送"
@@ -455,6 +503,15 @@ private fun HeaderPill(
     }
 }
 
+private data class ToolboxFeatureItem(
+    val key: String,
+    val emoji: String,
+    val title: String,
+    val subtitle: String,
+    val statusLabel: String,
+    val isActive: Boolean,
+)
+
 @Composable
 private fun ChannelNavChip(
     label: String,
@@ -466,19 +523,19 @@ private fun ChannelNavChip(
         onClick = onClick,
         shape = RoundedCornerShape(18.dp),
         color = if (selected) {
-            if (isDark) Color(0xFF1B3322) else BrandGreenSoft
+            BrandGreen.copy(alpha = if (isDark) 0.22f else 0.12f)
         } else {
             androidx.compose.material3.MaterialTheme.colorScheme.surface
         },
         border = BorderStroke(1.dp, if (selected) BrandGreen else if (isDark) DarkOutline else OutlineSoft),
         modifier = Modifier.height(36.dp)
     ) {
-        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 13.dp)) {
+        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 14.dp)) {
             Text(
-                label,
-                fontSize = 12.sp,
+                text = label,
+                fontSize = 12.5.sp,
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                color = if (selected) BrandGreen else TextSecondary,
+                color = if (selected) BrandGreen else if (isDark) Color(0xFF9CA3AF) else TextSecondary,
                 maxLines = 1,
                 softWrap = false
             )
@@ -509,15 +566,17 @@ fun ChannelHubScreen(
             channelRepo.deleteInstance(staleInstance.id)
         }
     }
-    var selectedSection by remember { mutableStateOf("all") }
+
+    var primaryTab by remember { mutableStateOf("channels") } // channels | remote | toolbox
+    var activeTool by remember { mutableStateOf<String?>(null) }
     var inlineRuleId by remember { mutableStateOf<String?>(null) }
     var isEditingInlineRule by remember { mutableStateOf(false) }
 
     LaunchedEffect(isEditingInlineRule) {
         onInlineEditorVisibilityChanged(isEditingInlineRule)
     }
-    LaunchedEffect(selectedSection) {
-        if (selectedSection != "rules") {
+    LaunchedEffect(primaryTab, activeTool) {
+        if (primaryTab != "toolbox" || activeTool != "rules") {
             isEditingInlineRule = false
         }
     }
@@ -525,35 +584,66 @@ fun ChannelHubScreen(
         onDispose { onInlineEditorVisibilityChanged(false) }
     }
 
+    androidx.activity.compose.BackHandler(
+        enabled = (primaryTab == "toolbox" && isEditingInlineRule) ||
+            (primaryTab == "toolbox" && activeTool != null) ||
+            primaryTab != "channels"
+    ) {
+        when {
+            primaryTab == "toolbox" && isEditingInlineRule -> isEditingInlineRule = false
+            primaryTab == "toolbox" && activeTool != null -> activeTool = null
+            else -> primaryTab = "channels"
+        }
+    }
+
     var testingStates by remember { mutableStateOf(mapOf<String, Boolean>()) }
     var testResults by remember { mutableStateOf(mapOf<String, String>()) }
 
     var editingInstance by remember { mutableStateOf<ForwardingChannelInstance?>(null) }
     var isAddingNew by remember { mutableStateOf(false) }
+    var initialAddChannelType by remember { mutableStateOf(ForwardingChannels.WECOM_BOT) }
     var instanceToDelete by remember { mutableStateOf<ForwardingChannelInstance?>(null) }
     var showFullTutorialDialog by remember { mutableStateOf(false) }
     var showForwardSettingsDialog by remember { mutableStateOf(false) }
+    var showChannelDirectory by remember { mutableStateOf(true) }
+    var directoryCategory by remember { mutableStateOf(ChannelCategory.ALL) }
+    var resumeTick by remember { mutableIntStateOf(0) }
 
-    val allChannelItems = remember(instances) {
-        val supportedDefinitions = ALL_CHANNEL_TYPE_DEFINITIONS
-        val catalogItems = supportedDefinitions.flatMap { definition ->
-            instances.filter { it.channelType == definition.type }.ifEmpty {
-                listOf(
-                    ForwardingChannelInstance(
-                        id = "catalog:${definition.type}",
-                        channelType = definition.type,
-                        name = definition.name,
-                        enabled = false,
-                        configJson = "{}"
-                    )
-                )
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                resumeTick++
             }
         }
-        catalogItems + instances.filter { instance ->
-            supportedDefinitions.none { it.type == instance.channelType }
-        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
-    val visibleInstances = if (selectedSection == "custom") instances else allChannelItems
+
+    val configuredInstances = remember(instances) {
+        instances.filter { !it.id.startsWith("catalog:") }
+    }
+
+    var latestRecordByKey by remember {
+        mutableStateOf<Map<String, org.fossify.messages.forwarding.ForwardingHistoryRecord>>(emptyMap())
+    }
+    LaunchedEffect(configuredInstances, testingStates, resumeTick) {
+        val map = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                val recent = org.fossify.messages.forwarding.ForwardingHistoryStore(context).records(limit = 120)
+                val out = LinkedHashMap<String, org.fossify.messages.forwarding.ForwardingHistoryRecord>()
+                for (rec in recent) {
+                    if (rec.channel.isNotBlank() && rec.channel !in out) {
+                        out[rec.channel] = rec
+                    }
+                }
+                out
+            }.getOrDefault(emptyMap())
+        }
+        latestRecordByKey = map
+    }
+
+    val timeFmt = remember { java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()) }
 
     val isDark = org.fossify.messages.ui.compose.theme.LocalGatewayDark.current
     val pageBgColor = androidx.compose.material3.MaterialTheme.colorScheme.background
@@ -570,26 +660,52 @@ fun ChannelHubScreen(
                 .padding(innerPadding)
                 .statusBarsPadding()
         ) {
-            // 恢复经典标题区结构，列表仍只展示用户真实创建的实例。
+            // 顶部标题栏（左侧自适应弹性占宽，右侧胶囊按钮 100% 完整展示绝不裁切）
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         if (onBack != null) {
-                            IconButton(onClick = onBack) {
+                            IconButton(onClick = onBack, modifier = Modifier.size(34.dp)) {
                                 Icon(painterResource(R.drawable.ic_chevron_left), "返回", tint = primaryTextColor)
                             }
                         }
-                        Text("通道管理", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = primaryTextColor)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "通道管理",
+                                fontSize = 20.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = primaryTextColor,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${configuredInstances.size} 个实例 · ${configuredInstances.count { it.enabled }} 个启用",
+                                fontSize = 11.5.sp,
+                                color = secondaryTextColor,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         if (onBack != null) {
                             HeaderPill("📋 记录", primaryTextColor, if (isDark) Color(0xFF252D3A) else Color(0xFFF1F5F9)) {
                                 context.startActivity(
@@ -600,327 +716,601 @@ fun ChannelHubScreen(
                                 )
                             }
                         }
-                        HeaderPill("⚙️ 转发设置", GatewayBlue, if (isDark) Color(0xFF1E293B) else Color(0xFFEFF6FF)) {
+                        HeaderPill("⚙️ 设置", BrandGreen, BrandGreen.copy(alpha = if (isDark) 0.20f else 0.10f)) {
                             showForwardSettingsDialog = true
                         }
-                        HeaderPill("📖 教程", BrandGreen, if (isDark) Color(0xFF1B3322) else BrandGreenSoft) {
+                        HeaderPill("📖 教程", secondaryTextColor, if (isDark) Color(0xFF232933) else Color(0xFFF1F5F9)) {
                             showFullTutorialDialog = true
                         }
                         Button(
-                            onClick = { isAddingNew = true },
+                            onClick = {
+                                initialAddChannelType = ForwardingChannels.WECOM_BOT
+                                isAddingNew = true
+                            },
                             shape = RoundedCornerShape(18.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = BrandGreen),
                             modifier = Modifier.height(34.dp),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
                         ) {
-                            Text("+ 自定义通道", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                            Text("+ 添加", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1, softWrap = false)
                         }
                     }
                 }
-                Spacer(modifier = Modifier.height(3.dp))
-                Text(
-                    "${instances.size} 个通道实例 · ${instances.count { it.enabled }} 个已启用",
-                    fontSize = 12.sp,
-                    color = secondaryTextColor
-                )
             }
 
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+            // 精简三项胶囊导航栏：通道 / 远程控制 / 工具箱（等比舒展不拥挤）
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                item {
-                    ChannelNavChip("🌐 全部", selectedSection == "all", isDark) { selectedSection = "all" }
-                }
-                item {
-                    ChannelNavChip("🔧 自定义", selectedSection == "custom", isDark) { selectedSection = "custom" }
-                }
-                item {
-                    ChannelNavChip("🎮 远程发送", selectedSection == "remote", isDark) { selectedSection = "remote" }
-                }
-                item {
-                    ChannelNavChip("⚡ 规则", selectedSection == "rules", isDark) { selectedSection = "rules" }
-                }
-                item {
-                    ChannelNavChip("📝 消息模板", selectedSection == "templates", isDark) { selectedSection = "templates" }
-                }
-                item {
-                    ChannelNavChip("💬 自动回复", selectedSection == "auto_reply", isDark) { selectedSection = "auto_reply" }
-                }
-                item {
-                    ChannelNavChip("📞 未接提醒", selectedSection == "missed_call", isDark) { selectedSection = "missed_call" }
-                }
-                item {
-                    ChannelNavChip("🔋 电量提醒", selectedSection == "low_battery", isDark) { selectedSection = "low_battery" }
-                }
-                item {
-                    ChannelNavChip("📋 验证码写入", selectedSection == "autofill", isDark) { selectedSection = "autofill" }
-                }
-                item {
-                    ChannelNavChip("💚 定时心跳", selectedSection == "heartbeat", isDark) { selectedSection = "heartbeat" }
-                }
-                item {
-                    ChannelNavChip("🔔 通知转发", selectedSection == "notification_forward", isDark) { selectedSection = "notification_forward" }
-                }
-                item {
-                    ChannelNavChip("📨 批量发送", selectedSection == "bulk_send", isDark) { selectedSection = "bulk_send" }
-                }
-                item {
-                    ChannelNavChip("⏰ 定时短信", selectedSection == "scheduled", isDark) { selectedSection = "scheduled" }
+                listOf(
+                    "channels" to "📡 通道",
+                    "remote" to "🎮 远程控制",
+                    "toolbox" to "🧰 工具箱"
+                ).forEach { (key, label) ->
+                    val selected = primaryTab == key
+                    Surface(
+                        onClick = { primaryTab = key },
+                        shape = RoundedCornerShape(18.dp),
+                        color = if (selected) {
+                            BrandGreen.copy(alpha = if (isDark) 0.22f else 0.12f)
+                        } else {
+                            androidx.compose.material3.MaterialTheme.colorScheme.surface
+                        },
+                        border = BorderStroke(1.dp, if (selected) BrandGreen else if (isDark) DarkOutline else OutlineSoft),
+                        modifier = Modifier.weight(1f).height(38.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize().padding(horizontal = 6.dp)) {
+                            Text(
+                                text = label,
+                                fontSize = 13.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (selected) BrandGreen else if (isDark) Color(0xFF9CA3AF) else TextSecondary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
                 }
             }
 
-            // 通道实例列表
-            if (selectedSection == "remote") {
-                org.fossify.messages.ui.compose.remote.RemoteControlScreen(onBack = null)
-            } else if (selectedSection == "rules") {
-                if (isEditingInlineRule) {
-                    org.fossify.messages.ui.compose.rules.RuleEditorScreen(
-                        ruleId = inlineRuleId,
-                        onNavigateBack = { isEditingInlineRule = false }
-                    )
-                } else {
-                    org.fossify.messages.ui.compose.rules.RuleManagementScreen(
-                        onNavigateBack = null,
-                        onNavigateToEditor = { id ->
-                            inlineRuleId = id
-                            isEditingInlineRule = true
-                        }
-                    )
+            // 内容分区
+            when (primaryTab) {
+                "remote" -> {
+                    org.fossify.messages.ui.compose.remote.RemoteControlScreen(onBack = null)
                 }
-            } else if (selectedSection == "templates") {
-                RuleStudioScreen(embeddedTemplateOnly = true)
-            } else if (selectedSection == "auto_reply") {
-                AutoReplyEmbeddedScreen()
-            } else if (selectedSection == "missed_call") {
-                MissedCallEmbeddedScreen()
-            } else if (selectedSection == "low_battery") {
-                LowBatteryEmbeddedScreen()
-            } else if (selectedSection == "autofill") {
-                AutofillEmbeddedScreen()
-            } else if (selectedSection == "heartbeat") {
-                HeartbeatEmbeddedScreen()
-            } else if (selectedSection == "notification_forward") {
-                NotificationForwardEmbeddedScreen()
-            } else if (selectedSection == "scheduled") {
-                ClassicFeatureEntryScreen(
-                    title = "定时短信",
-                    description = "创建、查看和管理计划发送的短信。",
-                    buttonText = "管理定时短信",
-                    activityClass = org.fossify.messages.activities.ScheduledMessagesActivity::class.java
-                )
-            } else if (selectedSection == "bulk_send") {
-                ClassicFeatureEntryScreen(
-                    title = "批量发送",
-                    description = "向多个号码批量发送短信，会产生运营商通信费用。",
-                    buttonText = "打开批量发送",
-                    activityClass = org.fossify.messages.activities.BulkSendActivity::class.java
-                )
-            } else if (visibleInstances.isEmpty()) {
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = androidx.compose.material3.MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, if (isDark) DarkOutline else OutlineSoft),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 20.dp)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Text("📭", fontSize = 40.sp)
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Text(
-                            text = if (selectedSection == "custom") "暂无自定义通道" else "暂无可用通道",
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = primaryTextColor
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = "点击右上角「+ 添加自定义通道」创建通道实例；旧版已配置通道会在升级后自动导入。",
-                            fontSize = 12.sp,
-                            color = secondaryTextColor,
-                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+
+                "toolbox" -> {
+                    val toolItems = remember(activeTool, resumeTick) {
+                        val ruleRepo = org.fossify.messages.forwarding.repository.RuleRepository.getInstance(context)
+                        val rulesOn = ruleRepo.isRulesEnabled()
+                        val rulesCount = ruleRepo.rulesFlow.value.size
+                        val callOn = org.fossify.messages.forwarding.CallForwardConfig(context).enabled
+                        val appCfg = org.fossify.messages.helpers.Config.newInstance(context)
+                        val hwOn = appCfg.enableLowBatteryReminder || appCfg.enablePowerDisconnectReminder || appCfg.enableSimHealthAlert
+                        val notifOn = org.fossify.messages.forwarding.NotificationForwardConfig(context).enabled
+                        val autoReplyCfg = org.fossify.messages.autoreply.AutoReplyConfig(context)
+                        val hbOn = org.fossify.messages.forwarding.HeartbeatConfig(context).enabled
+                        val keepCount = org.fossify.messages.messaging.KeepNumberScheduler.getRules(context).count { it.enabled }
+                        val autofillOn = org.fossify.messages.autofill.AutofillConfig(context).enabled
+                        listOf(
+                            ToolboxFeatureItem("rules", "⚡", "转发分流规则", "按关键词/发件人/卡槽分流", if (rulesOn) "开启·${rulesCount}条" else if (rulesCount > 0) "${rulesCount}条规则" else "未启用", rulesOn),
+                            ToolboxFeatureItem("templates", "📝", "全局消息模板", "自定义推送格式与占位符", "点击配置", false),
+                            ToolboxFeatureItem("missed_call", "📞", "来电提醒", "未接/响铃第1秒推送", if (callOn) "已开启" else "未开启", callOn),
+                            ToolboxFeatureItem("low_battery", "🔋", "硬件与掉卡告警", "低电 · 断电 · SIM无服务", if (hwOn) "守护中" else "未开启", hwOn),
+                            ToolboxFeatureItem("notification_forward", "🔔", "应用通知转发", "微信/支付宝等按包名分流", if (notifOn) "已开启" else "未开启", notifOn),
+                            ToolboxFeatureItem("auto_reply", "💬", "自动回复", "关键词自动回信与审计", if (autoReplyCfg.enabled) "开启·${autoReplyCfg.rules.size}条" else "未开启", autoReplyCfg.enabled),
+                            ToolboxFeatureItem("heartbeat", "💚", "定时心跳", "周期报活验证备用机在线", if (hbOn) "已开启" else "未开启", hbOn),
+                            ToolboxFeatureItem("keep_number", "📅", "定期自动保号", "30/60/90/180天循环发信", if (keepCount > 0) "${keepCount}个计划" else "去设置", keepCount > 0),
+                            ToolboxFeatureItem("autofill", "🔑", "验证码填充", "剪贴板自动写入与通知提取", if (autofillOn) "已开启" else "未开启", autofillOn),
+                            ToolboxFeatureItem("scheduled", "⏰", "定时短信", "指定日期时间单次发送", "点击管理", false),
+                            ToolboxFeatureItem("bulk_send", "📨", "批量发送", "多收件人断点防重群发", "点击打开", false),
                         )
                     }
-                }
-            } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    items(visibleInstances, key = { it.id }) { instance ->
-                        val def = getChannelTypeDefinition(instance.channelType)
-                        val isCatalogPlaceholder = instance.id.startsWith("catalog:")
-                        val isTesting = testingStates[instance.id] == true
-                        val testMsg = testResults[instance.id]
 
-                        Surface(
-                            shape = RoundedCornerShape(20.dp),
-                            color = androidx.compose.material3.MaterialTheme.colorScheme.surface,
-                            shadowElevation = 2.dp,
-                            border = BorderStroke(1.dp, if (isDark) DarkOutline else Color(0xFFF0F3F7)),
-                            modifier = Modifier.fillMaxWidth()
+                    if (activeTool == null) {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(
+                                start = 16.dp,
+                                end = 16.dp,
+                                top = 6.dp,
+                                bottom = LocalGatewayBottomPadding.current
+                            ),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Column(modifier = Modifier.padding(14.dp)) {
+                            items(toolItems.chunked(2)) { rowPair ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
-                                    Surface(
-                                        shape = RoundedCornerShape(14.dp),
-                                        color = if (isDark) Color(0xFF1B3322) else BrandGreenSoft,
-                                        modifier = Modifier.size(42.dp)
-                                    ) {
-                                        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                                            Text(text = def?.iconEmoji ?: "📡", fontSize = 20.sp)
+                                    rowPair.forEach { tool ->
+                                        Surface(
+                                            onClick = { activeTool = tool.key },
+                                            shape = RoundedCornerShape(18.dp),
+                                            color = androidx.compose.material3.MaterialTheme.colorScheme.surface,
+                                            shadowElevation = 1.5.dp,
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (tool.isActive) BrandGreen.copy(alpha = 0.45f)
+                                                else if (isDark) DarkOutline else OutlineSoft
+                                            ),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(14.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(12.dp),
+                                                        color = if (tool.isActive) {
+                                                            BrandGreen.copy(alpha = if (isDark) 0.22f else 0.12f)
+                                                        } else {
+                                                            if (isDark) Color(0xFF232933) else Color(0xFFF3F4F6)
+                                                        },
+                                                        modifier = Modifier.size(36.dp)
+                                                    ) {
+                                                        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                                                            Text(tool.emoji, fontSize = 18.sp)
+                                                        }
+                                                    }
+                                                    Surface(
+                                                        shape = RoundedCornerShape(10.dp),
+                                                        color = if (tool.isActive) {
+                                                            BrandGreen.copy(alpha = if (isDark) 0.22f else 0.12f)
+                                                        } else {
+                                                            if (isDark) Color(0xFF252A32) else Color(0xFFF3F4F6)
+                                                        }
+                                                    ) {
+                                                        Text(
+                                                            text = tool.statusLabel,
+                                                            fontSize = 10.5.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = if (tool.isActive) BrandGreen else secondaryTextColor,
+                                                            maxLines = 1,
+                                                            softWrap = false,
+                                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                                        )
+                                                    }
+                                                }
+                                                Text(
+                                                    text = tool.title,
+                                                    fontSize = 14.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = primaryTextColor,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = tool.subtitle,
+                                                    fontSize = 11.sp,
+                                                    color = secondaryTextColor,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
                                         }
                                     }
-
-                                    Spacer(modifier = Modifier.width(12.dp))
-
-                                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Text(
-                                                text = instance.name,
-                                                fontSize = 15.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = primaryTextColor,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
+                                    if (rowPair.size == 1) {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        val currentToolMeta = toolItems.firstOrNull { it.key == activeTool }
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            if (!isEditingInlineRule) {
+                                Surface(
+                                    color = androidx.compose.material3.MaterialTheme.colorScheme.surface,
+                                    border = BorderStroke(0.5.dp, if (isDark) DarkOutline else OutlineSoft),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        TextButton(onClick = { activeTool = null }) {
+                                            Text("‹ 返回工具箱", color = BrandGreen, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                                         }
-                                        Spacer(modifier = Modifier.height(2.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
                                         Text(
-                                            text = "${def?.name ?: instance.channelType} · ${getInstanceSummary(instance)}",
+                                            text = "${currentToolMeta?.emoji.orEmpty()} ${currentToolMeta?.title.orEmpty()}",
+                                            fontSize = 15.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = primaryTextColor
+                                        )
+                                    }
+                                }
+                            }
+                            when (activeTool) {
+                                "rules" -> {
+                                    if (isEditingInlineRule) {
+                                        org.fossify.messages.ui.compose.rules.RuleEditorScreen(
+                                            ruleId = inlineRuleId,
+                                            onNavigateBack = { isEditingInlineRule = false }
+                                        )
+                                    } else {
+                                        org.fossify.messages.ui.compose.rules.RuleManagementScreen(
+                                            onNavigateBack = null,
+                                            embedded = true,
+                                            onNavigateToEditor = { id ->
+                                                inlineRuleId = id
+                                                isEditingInlineRule = true
+                                            }
+                                        )
+                                    }
+                                }
+                                "templates" -> RuleStudioScreen(embeddedTemplateOnly = true)
+                                "auto_reply" -> AutoReplyEmbeddedScreen()
+                                "missed_call" -> MissedCallEmbeddedScreen()
+                                "low_battery" -> LowBatteryEmbeddedScreen()
+                                "autofill" -> AutofillEmbeddedScreen()
+                                "heartbeat" -> HeartbeatEmbeddedScreen()
+                                "keep_number" -> KeepNumberEmbeddedScreen()
+                                "notification_forward" -> NotificationForwardEmbeddedScreen()
+                                "scheduled" -> ClassicFeatureEntryScreen(
+                                    title = "定时短信",
+                                    description = "创建、查看和管理计划发送的短信。",
+                                    buttonText = "管理定时短信",
+                                    activityClass = org.fossify.messages.activities.ScheduledMessagesActivity::class.java
+                                )
+                                "bulk_send" -> ClassicFeatureEntryScreen(
+                                    title = "批量发送",
+                                    description = "向多个号码批量发送短信，会产生运营商通信费用。",
+                                    buttonText = "打开批量发送",
+                                    activityClass = org.fossify.messages.activities.BulkSendActivity::class.java
+                                )
+                            }
+                        }
+                    }
+                }
+
+                else -> {
+                    val directoryExpanded = configuredInstances.isEmpty() || showChannelDirectory
+                    val filteredDefs = remember(directoryCategory) {
+                        if (directoryCategory == ChannelCategory.ALL) ALL_CHANNEL_TYPE_DEFINITIONS
+                        else ALL_CHANNEL_TYPE_DEFINITIONS.filter { it.category == directoryCategory }
+                    }
+
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (configuredInstances.isEmpty()) {
+                            item(key = "empty_configured_hint") {
+                                Surface(
+                                    shape = RoundedCornerShape(18.dp),
+                                    color = androidx.compose.material3.MaterialTheme.colorScheme.surface,
+                                    border = BorderStroke(1.dp, if (isDark) DarkOutline else OutlineSoft),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(18.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally
+                                    ) {
+                                        Text("📡 尚未添加推送通道", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = primaryTextColor)
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Text(
+                                            text = "从下方分类目录点选需要的平台即可快速配置（不再混排未配置的灰色占位卡）。",
                                             fontSize = 12.sp,
                                             color = secondaryTextColor,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
                                         )
                                     }
-
-                                    Switch(
-                                        checked = instance.enabled,
-                                        onCheckedChange = { targetState ->
-                                            if (isCatalogPlaceholder) {
-                                                editingInstance = instance
-                                            } else {
-                                                channelRepo.toggleInstanceEnabled(instance.id, targetState)
-                                                if (instance.channelType == ForwardingChannels.DINGTALK) {
-                                                    val remoteRepo = RemoteSourceRepository.getInstance(context)
-                                                    val linkedId = linkedDingTalkSourceId(instance.id)
-                                                    if (remoteRepo.getSourceById(linkedId) != null) {
-                                                        remoteRepo.toggleEnabled(linkedId, targetState)
-                                                    } else {
-                                                        syncLinkedDingTalkSource(context, instance.copy(enabled = targetState))
-                                                    }
-                                                }
-                                                Toast.makeText(context, "【${instance.name}】已${if (targetState) "启用" else "停用"}", Toast.LENGTH_SHORT).show()
-                                            }
-                                        },
-                                        colors = SwitchDefaults.colors(
-                                            checkedThumbColor = Color.White,
-                                            checkedTrackColor = BrandGreen
-                                        )
-                                    )
                                 }
+                            }
+                        } else {
+                            items(configuredInstances, key = { it.id }) { instance ->
+                                val def = getChannelTypeDefinition(instance.channelType)
+                                val isTesting = testingStates[instance.id] == true
+                                val testMsg = testResults[instance.id]
+                                val latestRec = latestRecordByKey["instance_${instance.id}"]
+                                    ?: configuredInstances.count { it.channelType == instance.channelType }
+                                        .takeIf { it == 1 }
+                                        ?.let { latestRecordByKey[instance.channelType] }
 
-                                if (testMsg != null) {
-                                    Spacer(modifier = Modifier.height(8.dp))
-                                    StatusBadge(
-                                        text = testMsg,
-                                        color = if (testMsg.contains("失败")) GatewayRed else GatewayGreen
-                                    )
-                                }
-
-                                Spacer(modifier = Modifier.height(12.dp))
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                                Surface(
+                                    shape = RoundedCornerShape(20.dp),
+                                    color = androidx.compose.material3.MaterialTheme.colorScheme.surface,
+                                    shadowElevation = 2.dp,
+                                    border = BorderStroke(1.dp, if (isDark) DarkOutline else Color(0xFFF0F3F7)),
+                                    modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Surface(
-                                        shape = RoundedCornerShape(8.dp),
-                                        color = if (isDark) Color(0xFF2C1E3A) else Color(0xFFF3E8FF)
-                                    ) {
-                                        Text(
-                                            text = def?.category?.title ?: "通道",
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = GatewayPurple,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                        )
-                                    }
-
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        if (!isCatalogPlaceholder) {
-                                            OutlinedButton(
-                                                onClick = { instanceToDelete = instance },
-                                                shape = RoundedCornerShape(12.dp),
-                                                border = BorderStroke(1.dp, GatewayRed.copy(alpha = 0.4f)),
-                                                modifier = Modifier.height(32.dp),
-                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
-                                            ) {
-                                                Text("删除", fontSize = 11.5.sp, color = GatewayRed)
-                                            }
-                                        }
-
-                                        OutlinedButton(
-                                            onClick = { editingInstance = instance },
-                                            shape = RoundedCornerShape(12.dp),
-                                            border = BorderStroke(1.dp, if (isDark) DarkOutline else OutlineSoft),
-                                            modifier = Modifier.height(32.dp),
-                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+                                    Column(modifier = Modifier.padding(14.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Text(if (isCatalogPlaceholder) "⚙️ 配置" else "⚙️ 编辑", fontSize = 11.5.sp, color = primaryTextColor)
+                                            Surface(
+                                                shape = RoundedCornerShape(14.dp),
+                                                color = BrandGreen.copy(alpha = if (isDark) 0.20f else 0.12f),
+                                                modifier = Modifier.size(42.dp)
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                                                    Text(text = def?.iconEmoji ?: "📡", fontSize = 20.sp)
+                                                }
+                                            }
+
+                                            Spacer(modifier = Modifier.width(12.dp))
+
+                                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    Text(
+                                                        text = instance.name,
+                                                        fontSize = 15.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = primaryTextColor,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                                Spacer(modifier = Modifier.height(2.dp))
+                                                Text(
+                                                    text = "${def?.name ?: instance.channelType} · ${getInstanceSummary(instance)}",
+                                                    fontSize = 12.sp,
+                                                    color = secondaryTextColor,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                if (latestRec != null) {
+                                                    val recStatusLabel = when (latestRec.status) {
+                                                        "success" -> "✅ 成功"
+                                                        "failed" -> "❌ 失败"
+                                                        "unknown" -> "❔ 结果未知"
+                                                        "running", "retry" -> "⚡ 发送中"
+                                                        else -> "⏳ 队列中"
+                                                    }
+                                                    val recStatusColor = when (latestRec.status) {
+                                                        "success" -> GatewayGreen
+                                                        "failed" -> GatewayRed
+                                                        "unknown" -> GatewayOrange
+                                                        else -> GatewayBlue
+                                                    }
+                                                    Spacer(modifier = Modifier.height(3.dp))
+                                                    Text(
+                                                        text = "最近投递 ${timeFmt.format(java.util.Date(latestRec.updatedAt))} · $recStatusLabel",
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                        color = recStatusColor,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+
+                                            Switch(
+                                                checked = instance.enabled,
+                                                onCheckedChange = { targetState ->
+                                                    channelRepo.toggleInstanceEnabled(instance.id, targetState)
+                                                    if (instance.channelType == ForwardingChannels.DINGTALK) {
+                                                        val remoteRepo = RemoteSourceRepository.getInstance(context)
+                                                        val linkedId = linkedDingTalkSourceId(instance.id)
+                                                        if (remoteRepo.getSourceById(linkedId) != null) {
+                                                            remoteRepo.toggleEnabled(linkedId, targetState)
+                                                        } else {
+                                                            syncLinkedDingTalkSource(context, instance.copy(enabled = targetState))
+                                                        }
+                                                    }
+                                                    Toast.makeText(context, "【${instance.name}】已${if (targetState) "启用" else "停用"}", Toast.LENGTH_SHORT).show()
+                                                },
+                                                colors = SwitchDefaults.colors(
+                                                    checkedThumbColor = Color.White,
+                                                    checkedTrackColor = BrandGreen
+                                                )
+                                            )
                                         }
 
-                                        if (!isCatalogPlaceholder) Button(
-                                            onClick = {
-                                                testingStates = testingStates + (instance.id to true)
-                                                scope.launch {
-                                                    val res = ChannelTestSender.sendTestInstance(context, instance)
-                                                    testingStates = testingStates + (instance.id to false)
-                                                    if (res.isSuccess) {
-                                                        testResults = testResults + (instance.id to "✅ 测试成功")
-                                                        Toast.makeText(context, "✅ [${instance.name}] 测试发送成功！", Toast.LENGTH_SHORT).show()
+                                        if (testMsg != null) {
+                                            Spacer(modifier = Modifier.height(8.dp))
+                                            StatusBadge(
+                                                text = testMsg,
+                                                color = if (testMsg.contains("失败")) GatewayRed else GatewayGreen
+                                            )
+                                        }
+
+                                        Spacer(modifier = Modifier.height(12.dp))
+
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = BrandGreen.copy(alpha = if (isDark) 0.18f else 0.10f)
+                                            ) {
+                                                Text(
+                                                    text = def?.category?.title ?: "通道",
+                                                    fontSize = 10.5.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = BrandGreen,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                                )
+                                            }
+
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                OutlinedButton(
+                                                    onClick = { instanceToDelete = instance },
+                                                    shape = RoundedCornerShape(12.dp),
+                                                    border = BorderStroke(1.dp, GatewayRed.copy(alpha = 0.4f)),
+                                                    modifier = Modifier.height(32.dp),
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+                                                ) {
+                                                    Text("删除", fontSize = 11.5.sp, color = GatewayRed)
+                                                }
+
+                                                OutlinedButton(
+                                                    onClick = { editingInstance = instance },
+                                                    shape = RoundedCornerShape(12.dp),
+                                                    border = BorderStroke(1.dp, if (isDark) DarkOutline else OutlineSoft),
+                                                    modifier = Modifier.height(32.dp),
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+                                                ) {
+                                                    Text("⚙️ 编辑", fontSize = 11.5.sp, color = primaryTextColor)
+                                                }
+
+                                                Button(
+                                                    onClick = {
+                                                        testingStates = testingStates + (instance.id to true)
+                                                        scope.launch {
+                                                            val res = ChannelTestSender.sendTestInstance(context, instance)
+                                                            testingStates = testingStates + (instance.id to false)
+                                                            if (res.isSuccess) {
+                                                                testResults = testResults + (instance.id to "✅ 测试成功")
+                                                                Toast.makeText(context, "✅ [${instance.name}] 测试发送成功！", Toast.LENGTH_SHORT).show()
+                                                            } else {
+                                                                val err = res.exceptionOrNull()?.message ?: "未知错误"
+                                                                testResults = testResults + (instance.id to "❌ 失败: ${err.take(12)}")
+                                                                Toast.makeText(context, "❌ [${instance.name}] 失败: $err", Toast.LENGTH_LONG).show()
+                                                            }
+                                                        }
+                                                    },
+                                                    shape = RoundedCornerShape(12.dp),
+                                                    colors = ButtonDefaults.buttonColors(containerColor = BrandGreen),
+                                                    modifier = Modifier.height(32.dp),
+                                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                                    enabled = !isTesting
+                                                ) {
+                                                    if (isTesting) {
+                                                        CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 2.dp, color = Color.White)
                                                     } else {
-                                                        val err = res.exceptionOrNull()?.message ?: "未知错误"
-                                                        testResults = testResults + (instance.id to "❌ 失败: ${err.take(12)}")
-                                                        Toast.makeText(context, "❌ [${instance.name}] 失败: $err", Toast.LENGTH_LONG).show()
+                                                        Text("测试", fontSize = 11.5.sp, color = Color.White, fontWeight = FontWeight.Bold)
                                                     }
                                                 }
-                                            },
-                                            shape = RoundedCornerShape(12.dp),
-                                            colors = ButtonDefaults.buttonColors(containerColor = BrandGreen),
-                                            modifier = Modifier.height(32.dp),
-                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                                            enabled = !isTesting
-                                        ) {
-                                            if (isTesting) {
-                                                CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 2.dp, color = Color.White)
-                                            } else {
-                                                Text("测试", fontSize = 11.5.sp, color = Color.White, fontWeight = FontWeight.Bold)
                                             }
                                         }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    item { Spacer(modifier = Modifier.height(LocalGatewayBottomPadding.current)) }
+                        // 可折叠「添加新通道」分类目录（左侧 weight(1f) 保证右侧「展开 ▼」绝不折行）
+                        item(key = "channel_directory_header") {
+                            Surface(
+                                onClick = {
+                                    if (configuredInstances.isNotEmpty()) {
+                                        showChannelDirectory = !showChannelDirectory
+                                    }
+                                },
+                                shape = RoundedCornerShape(16.dp),
+                                color = BrandGreen.copy(alpha = if (isDark) 0.16f else 0.08f),
+                                border = BorderStroke(1.dp, BrandGreen.copy(alpha = 0.32f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "➕ 点击下方卡片添加渠道",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = BrandGreen,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f).padding(end = 8.dp)
+                                    )
+                                    if (configuredInstances.isNotEmpty()) {
+                                        Text(
+                                            text = if (directoryExpanded) "收起 ▲" else "展开 ▼",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = BrandGreen,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (directoryExpanded) {
+                            item(key = "channel_directory_categories") {
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    items(ChannelCategory.entries) { cat ->
+                                        ChannelNavChip(
+                                            label = "${cat.emoji} ${cat.title}",
+                                            selected = directoryCategory == cat,
+                                            isDark = isDark,
+                                            onClick = { directoryCategory = cat }
+                                        )
+                                    }
+                                }
+                            }
+
+                            items(filteredDefs.chunked(2)) { pair ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    pair.forEach { def ->
+                                        Surface(
+                                            onClick = {
+                                                initialAddChannelType = def.type
+                                                isAddingNew = true
+                                            },
+                                            shape = RoundedCornerShape(14.dp),
+                                            color = androidx.compose.material3.MaterialTheme.colorScheme.surface,
+                                            border = BorderStroke(1.dp, if (isDark) DarkOutline else OutlineSoft),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(10.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(def.iconEmoji, fontSize = 18.sp)
+                                                Spacer(modifier = Modifier.width(8.dp))
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = def.name,
+                                                        fontSize = 12.5.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = primaryTextColor,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                    Text(
+                                                        text = def.description,
+                                                        fontSize = 10.5.sp,
+                                                        color = secondaryTextColor,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (pair.size == 1) {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+
+                        item { Spacer(modifier = Modifier.height(LocalGatewayBottomPadding.current)) }
+                    }
                 }
             }
         }
     }
 
-    // 转发高级设置弹窗
     if (showForwardSettingsDialog) {
         ForwardSettingsDialog(onDismiss = { showForwardSettingsDialog = false })
     }
@@ -929,6 +1319,7 @@ fun ChannelHubScreen(
     if (isAddingNew) {
         InstanceEditorDialog(
             existingInstance = null,
+            initialChannelType = initialAddChannelType,
             onDismiss = { isAddingNew = false },
             onSaved = { newInst ->
                 channelRepo.saveInstance(newInst)
@@ -992,6 +1383,7 @@ fun ChannelHubScreen(
                     onClick = {
                         channelRepo.deleteInstance(inst.id)
                         deleteLinkedDingTalkSource(context, inst)
+                        pruneDeletedChannelReferences(context, inst.id)
                         Toast.makeText(context, "已删除通道实例【${inst.name}】", Toast.LENGTH_SHORT).show()
                         instanceToDelete = null
                     },
@@ -1071,7 +1463,8 @@ private fun LegacyFeatureEntry(
 fun InstanceEditorDialog(
     existingInstance: ForwardingChannelInstance?,
     onDismiss: () -> Unit,
-    onSaved: (ForwardingChannelInstance) -> Unit
+    onSaved: (ForwardingChannelInstance) -> Unit,
+    initialChannelType: String = ForwardingChannels.WECOM_BOT,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1079,7 +1472,7 @@ fun InstanceEditorDialog(
     val weComSources = remoteSources.filter { it.type == RemoteSourceType.WECOM }
     val isEditing = existingInstance != null
     var selectedType by remember {
-        mutableStateOf(existingInstance?.channelType ?: ForwardingChannels.WECOM_BOT)
+        mutableStateOf(existingInstance?.channelType ?: initialChannelType)
     }
     var instanceName by remember {
         mutableStateOf(
@@ -1283,9 +1676,12 @@ fun InstanceEditorDialog(
         ForwardingChannels.WECOM_STREAM -> weComSourceId.isNotBlank() && f1.isNotBlank()
         ForwardingChannels.FEISHU_APP -> listOf(f1, f2, f3).all { it.isNotBlank() }
         ForwardingChannels.FEISHU, ForwardingChannels.FEISHU_BOT -> f1.isNotBlank()
-        ForwardingChannels.DINGTALK -> f1.isNotBlank() && (
-            !dingTalkWhitelistEnabled || f3.isBlank() || f4.isBlank() || f6.isNotBlank()
+        ForwardingChannels.DINGTALK -> {
+            val parsedUsers = splitAccessList(f6)
+            f1.isNotBlank() && (
+                !dingTalkWhitelistEnabled || f3.isBlank() || f4.isBlank() || parsedUsers.isNotEmpty()
             )
+        }
         ForwardingChannels.BARK -> f1.isNotBlank() && f2.isNotBlank()
         ForwardingChannels.WEBSOCKET -> f1.isNotBlank()
         ForwardingChannels.TELEGRAM -> f1.isNotBlank() && f2.isNotBlank()
@@ -1338,10 +1734,13 @@ fun InstanceEditorDialog(
             ForwardingChannels.WECOM_STREAM -> configJson.put("sourceInstanceId", weComSourceId).put("chatId", f1)
             ForwardingChannels.FEISHU_APP -> configJson.put("appId", f1).put("appSecret", f2).put("receiveId", f3)
             ForwardingChannels.FEISHU, ForwardingChannels.FEISHU_BOT -> configJson.put("webhook", f1).put("secret", f2)
-            ForwardingChannels.DINGTALK -> configJson.put("webhook", f1).put("secret", f2)
-                .put("clientId", f3).put("clientSecret", f4).put("customCommandPrefix", f5)
-                .put("whitelistEnabled", dingTalkWhitelistEnabled)
-                .put("authorizedUsers", f6).put("authorizedGroups", f7)
+            ForwardingChannels.DINGTALK -> {
+                val parsedUsers = splitAccessList(f6)
+                configJson.put("webhook", f1).put("secret", f2)
+                    .put("clientId", f3).put("clientSecret", f4).put("customCommandPrefix", f5)
+                    .put("whitelistEnabled", dingTalkWhitelistEnabled && parsedUsers.isNotEmpty())
+                    .put("authorizedUsers", f6).put("authorizedGroups", f7)
+            }
             ForwardingChannels.BARK -> configJson.put("serverUrl", f1).put("deviceKey", f2)
                 .put("level", barkLevel.ifBlank { "active" })
                 .put("group", barkGroup.trim())
@@ -1696,13 +2095,14 @@ fun InstanceEditorDialog(
                             )
                         }
                         if (dingTalkWhitelistEnabled) {
+                            val missingAuthUsers = f3.isNotBlank() && f4.isNotBlank() && splitAccessList(f6).isEmpty()
                             OutlinedTextField(
                                 value = f6,
                                 onValueChange = { f6 = it },
                                 label = { Text("授权用户 ID（必填）") },
-                                isError = f3.isNotBlank() && f4.isNotBlank() && f6.isBlank(),
+                                isError = missingAuthUsers,
                                 supportingText = {
-                                    if (f3.isNotBlank() && f4.isNotBlank() && f6.isBlank()) Text("开启白名单后至少填写一个用户 ID")
+                                    if (missingAuthUsers) Text("开启白名单后至少填写一个用户 ID")
                                 },
                                 modifier = Modifier.fillMaxWidth()
                             )
@@ -2362,15 +2762,36 @@ fun ForwardSettingsDialog(onDismiss: () -> Unit) {
     var delaySeconds by remember { mutableStateOf(if (config.forwardingDelaySeconds > 0) config.forwardingDelaySeconds else 5) }
 
     fun persistAndDismiss() {
+        config.markAsReadAfterForward = markAsRead
+        config.enablePrivacyMask = enablePrivacyMask
+        config.maskVerificationCode = maskVerificationCode
         config.simOneLabel = simOneLabel
         config.simTwoLabel = simTwoLabel
         config.simOneNumber = simOneNumber
         config.simTwoNumber = simTwoNumber
+        config.smsDirectOnlyOnNoNetwork = smsDirectOnlyOnNoNetwork
+        config.smsDirectRateLimitEnabled = smsDirectRateLimitEnabled
         val parsedHour = (smsDirectHourLimitText.toIntOrNull() ?: MultiForwardConfig.DEFAULT_SMS_DIRECT_HOUR_LIMIT).coerceIn(1, 1000)
         val parsedMin = (smsDirectMinuteLimitText.toIntOrNull() ?: MultiForwardConfig.DEFAULT_SMS_DIRECT_MINUTE_LIMIT).coerceIn(1, parsedHour.coerceAtMost(200))
         config.smsDirectHourLimit = parsedHour
         config.smsDirectMinuteLimit = parsedMin
+        config.smsDirectNetworkFailoverEnabled = smsDirectNetworkFailoverEnabled
+        config.smsDirectFailoverOtpOnly = smsDirectFailoverOtpOnly
         config.smsDirectFailoverDailyLimit = (smsDirectFailoverDailyLimitText.toIntOrNull() ?: 5).coerceIn(1, 50)
+        config.richBotCardEnabled = richBotCardEnabled
+        config.burstProtectionEnabled = burstProtectionEnabled
+        config.burstThresholdCount = burstThresholdCount.coerceIn(5, 30)
+        config.forwardMmsSummary = forwardMmsSummary
+        if (appConfig.autoCleanExpiredOtpDays != autoCleanOtpDays) {
+            appConfig.autoCleanExpiredOtpDays = autoCleanOtpDays
+            org.fossify.messages.helpers.LowBatteryCheckWorker.sync(context.applicationContext)
+        }
+        if (config.rootEnhancementEnabled != rootEnhancementEnabled) {
+            config.rootEnhancementEnabled = rootEnhancementEnabled
+            org.fossify.messages.security.root.RootMaintenanceWorker.sync(context)
+        }
+        config.forwardingDelaySeconds = if (delayEnabled) delaySeconds.coerceIn(1, 60) else 0
+        Toast.makeText(context, "转发高级设置已保存", Toast.LENGTH_SHORT).show()
         onDismiss()
     }
 
@@ -2403,10 +2824,7 @@ fun ForwardSettingsDialog(onDismiss: () -> Unit) {
                     }
                     Switch(
                         checked = markAsRead,
-                        onCheckedChange = {
-                            markAsRead = it
-                            config.markAsReadAfterForward = it
-                        }
+                        onCheckedChange = { markAsRead = it }
                     )
                 }
 
@@ -2430,10 +2848,7 @@ fun ForwardSettingsDialog(onDismiss: () -> Unit) {
                         }
                         Switch(
                             checked = enablePrivacyMask,
-                            onCheckedChange = {
-                                enablePrivacyMask = it
-                                config.enablePrivacyMask = it
-                            }
+                            onCheckedChange = { enablePrivacyMask = it }
                         )
                     }
                     if (enablePrivacyMask) {
@@ -2452,10 +2867,7 @@ fun ForwardSettingsDialog(onDismiss: () -> Unit) {
                             }
                             Switch(
                                 checked = maskVerificationCode,
-                                onCheckedChange = {
-                                    maskVerificationCode = it
-                                    config.maskVerificationCode = it
-                                }
+                                onCheckedChange = { maskVerificationCode = it }
                             )
                         }
                     }
@@ -2531,10 +2943,7 @@ fun ForwardSettingsDialog(onDismiss: () -> Unit) {
                         }
                         Switch(
                             checked = smsDirectOnlyOnNoNetwork,
-                            onCheckedChange = {
-                                smsDirectOnlyOnNoNetwork = it
-                                config.smsDirectOnlyOnNoNetwork = it
-                            }
+                            onCheckedChange = { smsDirectOnlyOnNoNetwork = it }
                         )
                     }
                     Row(
@@ -2552,10 +2961,7 @@ fun ForwardSettingsDialog(onDismiss: () -> Unit) {
                         }
                         Switch(
                             checked = smsDirectRateLimitEnabled,
-                            onCheckedChange = {
-                                smsDirectRateLimitEnabled = it
-                                config.smsDirectRateLimitEnabled = it
-                            }
+                            onCheckedChange = { smsDirectRateLimitEnabled = it }
                         )
                     }
                     if (smsDirectRateLimitEnabled) {
@@ -2597,10 +3003,7 @@ fun ForwardSettingsDialog(onDismiss: () -> Unit) {
                         }
                         Switch(
                             checked = smsDirectNetworkFailoverEnabled,
-                            onCheckedChange = {
-                                smsDirectNetworkFailoverEnabled = it
-                                config.smsDirectNetworkFailoverEnabled = it
-                            }
+                            onCheckedChange = { smsDirectNetworkFailoverEnabled = it }
                         )
                     }
                     if (smsDirectNetworkFailoverEnabled) {
@@ -2615,10 +3018,7 @@ fun ForwardSettingsDialog(onDismiss: () -> Unit) {
                             }
                             Switch(
                                 checked = smsDirectFailoverOtpOnly,
-                                onCheckedChange = {
-                                    smsDirectFailoverOtpOnly = it
-                                    config.smsDirectFailoverOtpOnly = it
-                                }
+                                onCheckedChange = { smsDirectFailoverOtpOnly = it }
                             )
                         }
                         OutlinedTextField(
@@ -2648,10 +3048,7 @@ fun ForwardSettingsDialog(onDismiss: () -> Unit) {
                         }
                         Switch(
                             checked = richBotCardEnabled,
-                            onCheckedChange = {
-                                richBotCardEnabled = it
-                                config.richBotCardEnabled = it
-                            }
+                            onCheckedChange = { richBotCardEnabled = it }
                         )
                     }
                     Row(
@@ -2665,10 +3062,7 @@ fun ForwardSettingsDialog(onDismiss: () -> Unit) {
                         }
                         Switch(
                             checked = burstProtectionEnabled,
-                            onCheckedChange = {
-                                burstProtectionEnabled = it
-                                config.burstProtectionEnabled = it
-                            }
+                            onCheckedChange = { burstProtectionEnabled = it }
                         )
                     }
                     if (burstProtectionEnabled) {
@@ -2678,11 +3072,7 @@ fun ForwardSettingsDialog(onDismiss: () -> Unit) {
                         }
                         Slider(
                             value = burstThresholdCount.toFloat(),
-                            onValueChange = {
-                                val v = it.toInt().coerceIn(5, 30)
-                                burstThresholdCount = v
-                                config.burstThresholdCount = v
-                            },
+                            onValueChange = { burstThresholdCount = it.toInt().coerceIn(5, 30) },
                             valueRange = 5f..30f,
                             steps = 24,
                             modifier = Modifier.fillMaxWidth()
@@ -2699,23 +3089,29 @@ fun ForwardSettingsDialog(onDismiss: () -> Unit) {
                         }
                         Switch(
                             checked = forwardMmsSummary,
-                            onCheckedChange = {
-                                forwardMmsSummary = it
-                                config.forwardMmsSummary = it
-                            }
+                            onCheckedChange = { forwardMmsSummary = it }
                         )
                     }
                     Text("过期纯验证码短信自动清理（自动豁免银行账单/余额/快递取件码）", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    val customInitialOtpDays = remember {
+                        appConfig.autoCleanExpiredOtpDays.takeIf { it > 0 && it !in setOf(0, 7, 15, 30) }
+                    }
+                    val otpDayChoices = buildList {
+                        add(0 to "关闭")
+                        add(7 to "7天前")
+                        add(15 to "15天前")
+                        add(30 to "30天前")
+                        val extraDays = autoCleanOtpDays.takeIf { it > 0 && it !in setOf(0, 7, 15, 30) } ?: customInitialOtpDays
+                        if (extraDays != null) {
+                            add(extraDays to "${extraDays}天前")
+                        }
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                        listOf(0 to "关闭", 7 to "7天前", 15 to "15天前", 30 to "30天前").forEach { (days, label) ->
+                        otpDayChoices.forEach { (days, label) ->
                             FilterChip(
                                 selected = autoCleanOtpDays == days,
-                                onClick = {
-                                    autoCleanOtpDays = days
-                                    appConfig.autoCleanExpiredOtpDays = days
-                                    org.fossify.messages.helpers.LowBatteryCheckWorker.sync(context.applicationContext)
-                                },
-                                label = { Text(label, fontSize = 11.5.sp) },
+                                onClick = { autoCleanOtpDays = days },
+                                label = { Text(label, fontSize = 11.5.sp, maxLines = 1, softWrap = false) },
                                 modifier = Modifier.weight(1f)
                             )
                         }
@@ -2742,11 +3138,7 @@ fun ForwardSettingsDialog(onDismiss: () -> Unit) {
                         }
                         Switch(
                             checked = rootEnhancementEnabled,
-                            onCheckedChange = {
-                                rootEnhancementEnabled = it
-                                config.rootEnhancementEnabled = it
-                                org.fossify.messages.security.root.RootMaintenanceWorker.sync(context)
-                            }
+                            onCheckedChange = { rootEnhancementEnabled = it }
                         )
                     }
 
@@ -2921,14 +3313,7 @@ fun ForwardSettingsDialog(onDismiss: () -> Unit) {
                         }
                         Switch(
                             checked = delayEnabled,
-                            onCheckedChange = { enabled ->
-                                delayEnabled = enabled
-                                if (!enabled) {
-                                    config.forwardingDelaySeconds = 0
-                                } else {
-                                    config.forwardingDelaySeconds = delaySeconds
-                                }
-                            }
+                            onCheckedChange = { enabled -> delayEnabled = enabled }
                         )
                     }
 
@@ -2947,11 +3332,7 @@ fun ForwardSettingsDialog(onDismiss: () -> Unit) {
                             }
                             Slider(
                                 value = delaySeconds.toFloat(),
-                                onValueChange = {
-                                    val sec = it.toInt().coerceIn(1, 60)
-                                    delaySeconds = sec
-                                    config.forwardingDelaySeconds = sec
-                                },
+                                onValueChange = { delaySeconds = it.toInt().coerceIn(1, 60) },
                                 valueRange = 1f..60f,
                                 steps = 59,
                                 modifier = Modifier.fillMaxWidth()

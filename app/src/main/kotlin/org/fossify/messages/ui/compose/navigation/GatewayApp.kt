@@ -87,7 +87,7 @@ fun GatewayApp(
 ) {
     IncomingVerificationPopup()
     val dockBackdrop = if (android.os.Build.VERSION.SDK_INT >= 33) top.yukonga.miuix.kmp.blur.rememberLayerBackdrop() else null
-    var selectedTab by remember { mutableStateOf(GatewayTab.MESSAGES) }
+    var selectedTab by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(GatewayTab.MESSAGES) }
     var settingsTarget by remember { mutableStateOf<String?>(null) }
     var settingsRequest by remember { mutableStateOf(0) }
     var editingRuleId by remember { mutableStateOf<String?>(null) }
@@ -103,6 +103,15 @@ fun GatewayApp(
     val isDockVisible = !isEditingRule && !isInlineEditorOpen &&
         !(selectedTab == GatewayTab.OPERATIONS && isSettingsNested)
     val dynamicBottomPadding = if (isDockVisible) safeBottom + 86.dp else safeBottom + 16.dp
+
+    androidx.activity.compose.BackHandler(
+        enabled = selectedTab != GatewayTab.MESSAGES &&
+            !isEditingRule &&
+            !isInlineEditorOpen &&
+            !(selectedTab == GatewayTab.OPERATIONS && isSettingsNested)
+    ) {
+        selectedTab = GatewayTab.MESSAGES
+    }
 
     androidx.compose.runtime.CompositionLocalProvider(LocalGatewayBottomPadding provides dynamicBottomPadding) {
         Box(
@@ -155,7 +164,8 @@ fun GatewayApp(
 
             if (isDockVisible) {
                 val tabs = GatewayTab.values().filterNot { it == GatewayTab.RULES }
-                if (org.fossify.messages.ui.compose.theme.LocalAppearance.current.material) {
+                val appearance = org.fossify.messages.ui.compose.theme.LocalAppearance.current
+                if (!appearance.floating) {
                     androidx.compose.material3.NavigationBar(Modifier.align(Alignment.BottomCenter)) {
                         tabs.forEach { tab ->
                             NavigationBarItem(selected = selectedTab == tab,
@@ -166,7 +176,7 @@ fun GatewayApp(
                                 label = { Text(tab.title) })
                         }
                     }
-                } else if (dockBackdrop == null || !org.fossify.messages.ui.compose.theme.LocalAppearance.current.floating) {
+                } else if (dockBackdrop == null) {
                     Surface(Modifier.align(Alignment.BottomCenter).padding(start = 28.dp, end = 28.dp, bottom = safeBottom + 8.dp),
                         shape = CircleShape, color = MaterialTheme.colorScheme.surface, shadowElevation = 8.dp) {
                         Row(Modifier.fillMaxWidth().padding(4.dp)) {
@@ -196,7 +206,7 @@ fun GatewayApp(
                                 settingsRequest = 0 } },
                     backdrop = dockBackdrop,
                     tabsCount = tabs.size,
-                    isBlurEnabled = org.fossify.messages.ui.compose.theme.LocalAppearance.current.blur && android.os.Build.VERSION.SDK_INT >= 33
+                    isBlurEnabled = appearance.blur && android.os.Build.VERSION.SDK_INT >= 33
                 ) { activate ->
                     tabs.forEachIndexed { index, tab ->
                         FloatingBottomBarItem(

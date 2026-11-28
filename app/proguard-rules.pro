@@ -83,6 +83,11 @@
 -keepattributes Signature,*Annotation*
 -keep class com.lark.oapi.event.model.** { *; }
 -keep class com.lark.oapi.service.im.v1.model.** { *; }
+-keep class com.lark.oapi.ws.model.** { *; }
+-keep class com.lark.oapi.core.response.** { *; }
+
+# Keep BaseSimpleActivity class name for SimpleActivity.getPackageName() caller check.
+-keepnames class org.fossify.commons.activities.BaseSimpleActivity
 
 # WorkManager 反射实例化所有自定义 Worker / CoroutineWorker，必须保留类名与双参构造器。
 -keep class org.fossify.messages.** extends androidx.work.ListenableWorker {

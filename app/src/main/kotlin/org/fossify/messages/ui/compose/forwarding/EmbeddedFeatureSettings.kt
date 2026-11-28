@@ -619,7 +619,11 @@ fun LowBatteryEmbeddedScreen() {
         item { FeatureCard {
             Text("发送通道", fontSize = 15.sp, fontWeight = FontWeight.Bold)
             Text(
-                if (!hasSelection) "沿用经典版通道选择" else realInstances.filter { it.id in selectedIds }.joinToString("、") { it.name }.ifBlank { "尚未选择通道" },
+                when {
+                    !hasSelection && cfg.lowBatteryChannels.isEmpty() -> "默认推送至全部已启用网络通道（不含短信直发）"
+                    !hasSelection -> "沿用经典版通道选择"
+                    else -> realInstances.filter { it.id in selectedIds }.joinToString("、") { it.name }.ifBlank { "尚未选择通道" }
+                },
                 fontSize = 12.sp,
                 color = TextSecondary
             )
@@ -1752,5 +1756,167 @@ fun NotificationForwardEmbeddedScreen() {
                 TextButton(onClick = { addingAppRoute = false }) { Text("取消") }
             }
         )
+    }
+}
+
+@Composable
+fun KeepNumberEmbeddedScreen() {
+    val context = LocalContext.current
+    var rules by remember { mutableStateOf(org.fossify.messages.messaging.KeepNumberScheduler.getRules(context)) }
+    var taskName by remember { mutableStateOf("保号定时短信") }
+    var targetNumber by remember { mutableStateOf("") }
+    var content by remember { mutableStateOf("CXLL") }
+    var simSlot by remember { mutableStateOf(0) }
+    var intervalDays by remember { mutableStateOf(30) }
+    val dateFmt = remember { java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.getDefault()) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            FeatureCard {
+                Text("周期循环自动保号发信", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "专为境外卡（ClubSIM / Ultra Mobile / giffgaff）及 8 元保号副卡设计：按设定天数自动循环使用指定 SIM 卡发送保号短信，发信前原子推进下次计划时间绝不重复扣费，并在发信后向转发通道推送回执。",
+                    fontSize = 12.sp,
+                    color = TextSecondary
+                )
+            }
+        }
+
+        if (rules.isNotEmpty()) {
+            item {
+                FeatureCard {
+                    Text("已配置的保号计划 (${rules.size})", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    rules.forEach { rule ->
+                        Surface(
+                            shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Text(
+                                        "${rule.name} · SIM ${rule.simSlotIndex + 1} → ${rule.targetNumber}",
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        "每 ${rule.intervalDays} 天 · 内容「${rule.content}」· 下次：${dateFmt.format(java.util.Date(rule.nextDueAtMs))}",
+                                        fontSize = 11.5.sp,
+                                        color = TextSecondary
+                                    )
+                                }
+                                Switch(
+                                    checked = rule.enabled,
+                                    onCheckedChange = { checked ->
+                                        val updated = rules.map { if (it.id == rule.id) it.copy(enabled = checked) else it }
+                                        rules = updated
+                                        org.fossify.messages.messaging.KeepNumberScheduler.saveRules(context, updated)
+                                    },
+                                    colors = SwitchDefaults.colors(checkedTrackColor = BrandGreen)
+                                )
+                                TextButton(onClick = {
+                                    val updated = rules.filterNot { it.id == rule.id }
+                                    rules = updated
+                                    org.fossify.messages.messaging.KeepNumberScheduler.saveRules(context, updated)
+                                }) {
+                                    Text("删除", color = GatewayRed, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            FeatureCard {
+                Text("新增循环保号计划", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                OutlinedTextField(
+                    value = taskName,
+                    onValueChange = { taskName = it },
+                    label = { Text("计划备注名称") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = targetNumber,
+                    onValueChange = { targetNumber = it.trim() },
+                    label = { Text("目标号码（如 10086 或境外保号号码）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = content,
+                    onValueChange = { content = it },
+                    label = { Text("发送短信内容") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text("选择发信卡槽", fontSize = 12.5.sp, color = TextSecondary)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(0 to "固定 SIM 1", 1 to "固定 SIM 2").forEach { (slot, label) ->
+                        androidx.compose.material3.FilterChip(
+                            selected = simSlot == slot,
+                            onClick = { simSlot = slot },
+                            label = { Text(label, fontSize = 12.sp) }
+                        )
+                    }
+                }
+                Text("选择自动循环周期", fontSize = 12.5.sp, color = TextSecondary)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(30, 60, 90, 180).forEach { days ->
+                        androidx.compose.material3.FilterChip(
+                            selected = intervalDays == days,
+                            onClick = { intervalDays = days },
+                            label = { Text("每${days}天", fontSize = 12.sp) }
+                        )
+                    }
+                }
+                Button(
+                    onClick = {
+                        if (targetNumber.isBlank() || content.isBlank()) {
+                            Toast.makeText(context, "请填写目标号码与短信内容", Toast.LENGTH_SHORT).show()
+                            return@Button
+                        }
+                        val multiCfg = MultiForwardConfig(context)
+                        val ownNumbers = listOf(multiCfg.simOneNumber, multiCfg.simTwoNumber).filter(String::isNotBlank)
+                        if (org.fossify.messages.forwarding.SmsDirectBillingPolicy.isSelfNumber(targetNumber.trim(), ownNumbers)) {
+                            Toast.makeText(context, "禁止填写本机号码作为保号发信目标，以防自收自发循环", Toast.LENGTH_LONG).show()
+                            return@Button
+                        }
+                        val newRule = org.fossify.messages.messaging.KeepNumberRule(
+                            name = taskName.ifBlank { "保号计划" },
+                            targetNumber = targetNumber.trim(),
+                            content = content.trim(),
+                            simSlotIndex = simSlot,
+                            intervalDays = intervalDays,
+                            enabled = true,
+                            nextDueAtMs = System.currentTimeMillis() + java.util.concurrent.TimeUnit.DAYS.toMillis(intervalDays.toLong())
+                        )
+                        val updated = rules + newRule
+                        rules = updated
+                        org.fossify.messages.messaging.KeepNumberScheduler.saveRules(context, updated)
+                        targetNumber = ""
+                        Toast.makeText(context, "已添加自动保号计划", Toast.LENGTH_SHORT).show()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = BrandGreen)
+                ) {
+                    Text("+ 添加保号计划")
+                }
+            }
+        }
+
+        item { Spacer(Modifier.height(LocalGatewayBottomPadding.current)) }
     }
 }

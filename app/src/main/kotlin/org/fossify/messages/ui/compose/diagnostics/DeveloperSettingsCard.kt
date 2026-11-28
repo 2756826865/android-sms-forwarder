@@ -22,6 +22,19 @@ fun DeveloperSettingsCard() {
     var liveIsland by remember { mutableStateOf(config.enableLiveIsland) }
     var recycleEnabled by remember { mutableStateOf(config.useRecycleBin) }
     var density by remember { mutableStateOf(config.homeListDensity) }
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                codePopup = config.showVerificationCodePopup
+                liveIsland = config.enableLiveIsland
+                recycleEnabled = config.useRecycleBin
+                density = config.homeListDensity
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     var editingList by remember { mutableStateOf<String?>(null) }
     var draft by remember { mutableStateOf("") }
     fun editList(kind: String) {
@@ -59,9 +72,18 @@ fun DeveloperSettingsCard() {
                 Text("启用短信回收站", Modifier.weight(1f))
                 Switch(recycleEnabled, onCheckedChange = { recycleEnabled = it; config.useRecycleBin = it })
             }
-            OutlinedButton(onClick = {
-                context.startActivity(Intent(context, RecycleBinConversationsActivity::class.java))
-            }) { Text("查看回收站") }
+            OutlinedButton(
+                onClick = {
+                    context.startActivity(Intent(context, RecycleBinConversationsActivity::class.java))
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("查看回收站") }
+            OutlinedButton(
+                onClick = {
+                    context.startActivity(Intent(context, org.fossify.messages.activities.SettingsActivity::class.java))
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("打开系统兼容与经典版更多设置") }
         }
     }
     if (editingList != null) AlertDialog(

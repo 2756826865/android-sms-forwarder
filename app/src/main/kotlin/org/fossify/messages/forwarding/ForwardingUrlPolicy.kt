@@ -6,13 +6,48 @@ object ForwardingUrlPolicy {
     fun isAllowed(url: String, allowPrivateHttp: Boolean): Boolean = runCatching {
         val uri = URI(url.trim())
         val scheme = uri.scheme?.lowercase()
-        val host = uri.host?.lowercase()?.removePrefix("[")?.removeSuffix("]").orEmpty()
+        val host = extractHost(uri)
         when (scheme) {
             "https" -> host.isNotBlank()
             "http" -> allowPrivateHttp && isPrivateHost(host)
             else -> false
         }
     }.getOrDefault(false)
+
+    private fun extractHost(uri: URI): String {
+        uri.host?.takeIf { it.isNotBlank() }?.let {
+            return it.lowercase().removePrefix("[").removeSuffix("]")
+        }
+        val authority = uri.rawAuthority?.takeIf { it.isNotBlank() } ?: return ""
+        val hostPort = authority.substringAfterLast('@')
+        if (hostPort.isBlank()) return ""
+        val rawHost = if (hostPort.startsWith("[")) {
+            val closeIdx = hostPort.indexOf(']')
+            if (closeIdx <= 1) return ""
+            val afterBracket = hostPort.substring(closeIdx + 1)
+            if (afterBracket.isNotEmpty()) {
+                if (!afterBracket.startsWith(":")) return ""
+                val portStr = afterBracket.substring(1)
+                if (portStr.isNotEmpty() && portStr.toIntOrNull()?.let { it in 1..65535 } != true) return ""
+            }
+            hostPort.substring(1, closeIdx)
+        } else {
+            val colonIdx = hostPort.indexOf(':')
+            if (colonIdx >= 0) {
+                if (hostPort.indexOf(':', colonIdx + 1) >= 0) return ""
+                val portStr = hostPort.substring(colonIdx + 1)
+                if (portStr.isNotEmpty() && portStr.toIntOrNull()?.let { it in 1..65535 } != true) return ""
+                hostPort.substring(0, colonIdx)
+            } else {
+                hostPort
+            }
+        }
+        if (rawHost.isBlank() || '%' in rawHost || rawHost.any { it.isWhitespace() || it in "/\\?#" }) return ""
+        if (':' !in rawHost && !rawHost.all { it.isLetterOrDigit() || it == '-' || it == '_' || it == '.' }) {
+            return ""
+        }
+        return rawHost.lowercase()
+    }
 
     fun requireAllowed(url: String, allowPrivateHttp: Boolean) {
         require(isAllowed(url, allowPrivateHttp)) {

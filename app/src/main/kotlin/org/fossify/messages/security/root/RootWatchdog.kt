@@ -64,7 +64,35 @@ object RootWatchdog {
     }
 
     fun stop(context: Context) {
-        File(context.filesDir, "root-watchdog/enabled").delete()
-        File(context.filesDir, "root-watchdog/heartbeat").delete()
+        val directory = File(context.filesDir, "root-watchdog")
+        File(directory, "enabled").delete()
+        File(directory, "heartbeat").delete()
+        val pidFile = File(directory, "pid")
+        val lock = File(directory, "lock")
+        val script = File(directory, "watch.sh")
+        val existingPid = runCatching { pidFile.readText().trim().toLongOrNull() }.getOrNull()
+        if (existingPid == null || existingPid <= 1L) {
+            pidFile.delete()
+            lock.delete()
+            return
+        }
+        val killCommand = "if tr '\\000' ' ' < /proc/$existingPid/cmdline 2>/dev/null | grep -F '${script.absolutePath}' >/dev/null 2>&1; then " +
+            "kill $existingPid 2>/dev/null; " +
+            "fi; rm -f '${pidFile.absolutePath}'; rmdir '${lock.absolutePath}' 2>/dev/null"
+        Thread({
+            try {
+                val proc = ProcessBuilder("su", "-c", killCommand).redirectErrorStream(true).start()
+                if (!proc.waitFor(5, TimeUnit.SECONDS)) {
+                    proc.destroyForcibly()
+                }
+            } catch (_: Exception) {
+            } finally {
+                pidFile.delete()
+                lock.delete()
+            }
+        }, "root-watchdog-stop").apply {
+            isDaemon = true
+            start()
+        }
     }
 }

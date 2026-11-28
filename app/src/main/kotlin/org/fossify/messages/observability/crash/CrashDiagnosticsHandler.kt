@@ -40,7 +40,7 @@ class CrashDiagnosticsHandler(
         val sw = StringWriter()
         throwable.printStackTrace(PrintWriter(sw))
         val fullStackTrace = sw.toString()
-        val topStackFrames = fullStackTrace.lines().take(15).joinToString("\n")
+        val topStackFrames = fullStackTrace.lines().take(60).joinToString("\n")
 
         val recentLogs = RingBufferLogManager.getRecentLogs(20).map {
             "[${it.level}] [${it.tag}] ${it.message}"

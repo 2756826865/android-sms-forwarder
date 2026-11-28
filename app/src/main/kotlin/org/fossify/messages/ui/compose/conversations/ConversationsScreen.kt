@@ -62,6 +62,7 @@ import com.bumptech.glide.load.engine.DiskCacheStrategy
 import org.fossify.messages.helpers.PhoneNumberDisplayHelper
 import org.fossify.messages.helpers.YellowPageHelper
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.fossify.messages.R
 import org.fossify.messages.activities.NewConversationActivity
@@ -93,9 +94,9 @@ fun ConversationsScreen(
     onSwitchToClassic: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     val uiState by conversationsViewModel.uiState.collectAsState()
     var searchQuery by remember { mutableStateOf("") }
-    var categoryFilter by remember { mutableStateOf("ALL") } // ALL, UNREAD, OTP, SERVICE
     var deleteTarget by remember { mutableStateOf<Conversation?>(null) }
     var confirmSync by remember { mutableStateOf(false) }
     var showMoreOptions by remember { mutableStateOf(false) }
@@ -144,9 +145,9 @@ fun ConversationsScreen(
     val primaryTextColor = if (isDark) Color.White else TextPrimary
     val secondaryTextColor = if (isDark) Color(0xFF9CA3AF) else TextSecondary
 
-    val filteredConversations = remember(uiState.conversations, uiState.searchThreadIds, searchQuery, categoryFilter) {
+    val filteredConversations = remember(uiState.conversations, uiState.searchThreadIds, searchQuery) {
         val query = searchQuery.trim()
-        val bySearch = if (query.isBlank()) {
+        if (query.isBlank()) {
             uiState.conversations
         } else {
             uiState.conversations.filter {
@@ -155,20 +156,6 @@ fun ConversationsScreen(
                 it.snippet.contains(query, ignoreCase = true) ||
                 it.phoneNumber.contains(query, ignoreCase = true)
             }
-        }
-        when (categoryFilter) {
-            "UNREAD" -> bySearch.filter { !it.read }
-            "OTP" -> bySearch.filter { conv ->
-                conv.snippet.contains("验证码") ||
-                    conv.snippet.contains("校验码") ||
-                    conv.snippet.contains("动态码") ||
-                    !org.fossify.messages.autofill.VerificationCodeExtractor.extractCode(conv.snippet).isNullOrBlank()
-            }
-            "SERVICE" -> bySearch.filter { conv ->
-                YellowPageHelper.isCommercialOrSpecialAddress(conv.phoneNumber) ||
-                    YellowPageHelper.extractSignature(conv.snippet) != null
-            }
-            else -> bySearch
         }
     }
 
@@ -191,12 +178,11 @@ fun ConversationsScreen(
                 onClick = {
                     context.startActivity(Intent(context, NewConversationActivity::class.java))
                 },
-                // Match v1.2.6 exactly; the compose action keeps its fixed green in every theme.
-                containerColor = Color(0xFF159447),
+                containerColor = BrandGreen,
                 contentColor = Color.White,
                 shape = CircleShape,
                 modifier = Modifier
-                    .padding(bottom = 80.dp)
+                    .padding(bottom = org.fossify.messages.ui.compose.navigation.LocalGatewayBottomPadding.current)
                     .size(56.dp)
             ) {
                 Icon(
@@ -212,7 +198,6 @@ fun ConversationsScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .statusBarsPadding()
         ) {
             // 顶部区域：大标题 + 副标题 + 经典版胶囊按钮 + 独立刷新按钮
             Row(
@@ -250,7 +235,7 @@ fun ConversationsScreen(
                     Surface(
                         onClick = onSwitchToClassic,
                         shape = RoundedCornerShape(22.dp),
-                        color = if (isDark) Color(0xFF1B3322) else BrandGreenSoft,
+                        color = BrandGreen.copy(alpha = if (isDark) 0.20f else 0.12f),
                         modifier = Modifier.height(38.dp)
                     ) {
                         Row(
@@ -306,7 +291,47 @@ fun ConversationsScreen(
                             onDismissRequest = { showMoreOptions = false }
                         ) {
                             androidx.compose.material3.DropdownMenuItem(
-                                text = { Text("全量同步历史短信") },
+                                text = { Text("✓ 全部标为已读") },
+                                enabled = uiState.conversations.any { !it.read },
+                                onClick = {
+                                    showMoreOptions = false
+                                    conversationsViewModel.markAllRead { count ->
+                                        android.widget.Toast.makeText(
+                                            context,
+                                            if (count > 0) "已将 $count 个未读会话标为已读" else "当前没有未读会话",
+                                            android.widget.Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                }
+                            )
+                            androidx.compose.material3.DropdownMenuItem(
+                                text = { Text("🗑️ 打开回收站") },
+                                onClick = {
+                                    showMoreOptions = false
+                                    context.startActivity(
+                                        Intent(context, org.fossify.messages.activities.RecycleBinConversationsActivity::class.java)
+                                    )
+                                }
+                            )
+                            androidx.compose.material3.DropdownMenuItem(
+                                text = { Text("🧹 清理过期验证码") },
+                                onClick = {
+                                    showMoreOptions = false
+                                    scope.launch {
+                                        val cleaned = withContext(Dispatchers.IO) {
+                                            org.fossify.messages.helpers.ExpiredOtpCleaner.runIfDue(context, force = true)
+                                        }
+                                        conversationsViewModel.refresh(isInitial = false)
+                                        android.widget.Toast.makeText(
+                                            context,
+                                            if (cleaned > 0) "已安全清理 $cleaned 条已读过期验证码" else "暂无符合安全清理条件的已读过期验证码",
+                                            android.widget.Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                }
+                            )
+                            androidx.compose.material3.DropdownMenuItem(
+                                text = { Text("🔄 全量同步历史短信") },
                                 enabled = !syncProgress.running,
                                 onClick = { showMoreOptions = false; confirmSync = true }
                             )
@@ -367,37 +392,6 @@ fun ConversationsScreen(
                             modifier = Modifier
                                 .clickable { searchQuery = "" }
                                 .padding(4.dp)
-                        )
-                    }
-                }
-            }
-
-            // 快捷分类筛选胶囊（全部 / 未读 / 验证码 / 服务号）
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                listOf(
-                    "ALL" to "全部",
-                    "UNREAD" to "未读",
-                    "OTP" to "🔑 验证码",
-                    "SERVICE" to "🏢 通知服务号"
-                ).forEach { (key, label) ->
-                    val selected = categoryFilter == key
-                    Surface(
-                        onClick = { categoryFilter = key },
-                        shape = RoundedCornerShape(16.dp),
-                        color = if (selected) BrandGreen else androidx.compose.material3.MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, if (selected) BrandGreen else if (isDark) DarkOutline else OutlineSoft),
-                    ) {
-                        Text(
-                            text = label,
-                            fontSize = 12.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (selected) Color.White else secondaryTextColor,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
                         )
                     }
                 }
@@ -728,7 +722,7 @@ fun ConversationItem(
                     modifier = Modifier
                         .size(46.dp)
                         .clip(CircleShape)
-                        .background(if (isDark) Color(0xFF1B3322) else BrandGreenSoft),
+                        .background(BrandGreen.copy(alpha = if (isDark) 0.20f else 0.12f)),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(

@@ -50,6 +50,8 @@ class ManualUpdateController(
         })
     }
 
+    private fun canShowUi(): Boolean = !activity.isFinishing && !activity.isDestroyed
+
     private fun cancel() {
         job?.cancel()
         activeCall?.cancel()
@@ -70,6 +72,7 @@ class ManualUpdateController(
                 GitHubRelease.parse(response.body?.string() ?: error("发布信息为空"))
             }
         }
+        if (!canShowUi()) return@runTask
         if (!release.isNewerThan(BuildConfig.VERSION_CODE.toLong())) {
             Toast.makeText(activity, "已是最新版本：${BuildConfig.VERSION_NAME}", Toast.LENGTH_LONG).show()
         } else {
@@ -156,10 +159,18 @@ class ManualUpdateController(
         }
         val original = extractSigs(installed)
         val incoming = extractSigs(archive)
-        check(original.isNotEmpty() && original.intersect(incoming).isNotEmpty()) { "安装包签名不匹配，无法覆盖安装" }
+        val hasMultipleSigners = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P &&
+            (installed.signingInfo?.hasMultipleSigners() == true || archive.signingInfo?.hasMultipleSigners() == true)
+        val sigValid = if (hasMultipleSigners) {
+            original.isNotEmpty() && incoming.isNotEmpty() && original.containsAll(incoming)
+        } else {
+            original.isNotEmpty() && incoming.isNotEmpty() && original.intersect(incoming).isNotEmpty()
+        }
+        check(sigValid) { "安装包签名不匹配，无法覆盖安装" }
     }
 
     private fun showInstall(apk: File, release: GitHubRelease) {
+        if (!canShowUi()) return
         AlertDialog.Builder(activity)
             .setTitle("安装包已下载并校验")
             .setMessage("${release.name}\n点击安装后，由系统确认覆盖安装并保留配置。")
@@ -170,6 +181,7 @@ class ManualUpdateController(
     }
 
     private fun install(apk: File, release: GitHubRelease) {
+        if (!canShowUi()) return
         if (!activity.packageManager.canRequestPackageInstalls()) {
             AlertDialog.Builder(activity)
                 .setTitle("允许安装更新")
@@ -201,7 +213,7 @@ class ManualUpdateController(
     }
 
     private fun runTask(title: String, action: suspend () -> Unit) {
-        if (job?.isActive == true) return
+        if (!canShowUi() || job?.isActive == true) return
         checkButton.isEnabled = false
         val progress = AlertDialog.Builder(activity).setTitle(title)
             .setMessage("可取消后重试，或通过发布页下载。")
@@ -219,7 +231,7 @@ class ManualUpdateController(
             } finally {
                 activeCall = null
                 runCatching {
-                    if (!activity.isFinishing && !activity.isDestroyed) {
+                    if (canShowUi() && progress.isShowing) {
                         progress.dismiss()
                     }
                 }
@@ -229,6 +241,7 @@ class ManualUpdateController(
     }
 
     private fun showError(message: String) {
+        if (!canShowUi()) return
         AlertDialog.Builder(activity).setTitle("更新未完成")
             .setMessage(message)
             .setPositiveButton("确定", null)

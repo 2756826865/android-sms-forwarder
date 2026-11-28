@@ -254,14 +254,21 @@ class AutoReplySettingsActivity : SimpleActivity() {
                 val includeKeywords = etKeywords.text.toString().split(",", "，").map { it.trim() }.filter { it.isNotEmpty() }
                 val excludeKeywords = etExclude.text.toString().split(",", "，").map { it.trim() }.filter { it.isNotEmpty() }
                 
-                val rawVal = etCooldownVal.text.toString().toIntOrNull() ?: 0
+                val rawText = etCooldownVal.text.toString().trim()
+                val rawVal = if (rawText.isEmpty()) {
+                    0L
+                } else if (rawText.all { it.isDigit() }) {
+                    rawText.toLongOrNull() ?: 525_600L
+                } else {
+                    rawText.toLongOrNull() ?: 0L
+                }
                 val unitPos = spCooldownUnit.selectedItemPosition
                 val calculatedMinutes = when (unitPos) {
-                    0 -> rawVal * 60 // 小时
-                    1 -> rawVal // 分钟 (如 1 分钟, 5 分钟, 30 分钟)
-                    2 -> rawVal * 1440 // 天
-                    else -> 0 // 不限制
-                }.coerceAtLeast(0)
+                    0 -> rawVal.coerceIn(0L, 525_600L) * 60L // 小时
+                    1 -> rawVal.coerceIn(0L, 525_600L) // 分钟 (如 1 分钟, 5 分钟, 30 分钟)
+                    2 -> rawVal.coerceIn(0L, 525_600L) * 1440L // 天
+                    else -> 0L // 不限制
+                }.coerceIn(0L, 525_600L).toInt()
 
                 val simScope = simScopes[spSim.selectedItemPosition.coerceIn(0, simScopes.lastIndex)]
 

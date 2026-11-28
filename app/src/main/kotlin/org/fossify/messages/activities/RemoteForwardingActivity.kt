@@ -16,6 +16,7 @@ class RemoteForwardingActivity : SimpleActivity() {
     private val multiConfig by lazy { MultiForwardConfig(applicationContext) }
     private val remoteSmsConfig by lazy { RemoteSmsCommandConfig(applicationContext) }
     private val remoteRepository by lazy { RemoteSourceRepository.getInstance(applicationContext) }
+    private var openedClassicSubSettings = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -37,24 +38,31 @@ class RemoteForwardingActivity : SimpleActivity() {
             }
         }
         binding.remoteForwardingSmsHolder.setOnClickListener {
+            openedClassicSubSettings = true
             startActivity(Intent(this, RemoteSmsCommandSettingsActivity::class.java))
         }
         binding.remoteForwardingDingtalkHolder.setOnClickListener {
+            openedClassicSubSettings = true
             startActivity(Intent(this, DingTalkRemoteControlSettingsActivity::class.java))
         }
         binding.remoteForwardingFeishuHolder.setOnClickListener {
+            openedClassicSubSettings = true
             startActivity(Intent(this, FeishuRemoteControlSettingsActivity::class.java))
         }
         binding.remoteForwardingWecomHolder.setOnClickListener {
+            openedClassicSubSettings = true
             startActivity(Intent(this, WeComRemoteControlSettingsActivity::class.java))
         }
         binding.remoteForwardingEmailHolder.setOnClickListener {
+            openedClassicSubSettings = true
             startActivity(Intent(this, EmailRemoteControlSettingsActivity::class.java))
         }
         binding.remoteForwardingTelegramHolder.setOnClickListener {
+            openedClassicSubSettings = true
             startActivity(Intent(this, TelegramRemoteControlSettingsActivity::class.java))
         }
         binding.remoteForwardingWebsocketHolder.setOnClickListener {
+            openedClassicSubSettings = true
             startActivity(Intent(this, WebSocketRemoteControlSettingsActivity::class.java))
         }
     }
@@ -62,7 +70,10 @@ class RemoteForwardingActivity : SimpleActivity() {
     override fun onResume() {
         super.onResume()
         applyMiuiTopAppBarChrome(binding.remoteForwardingAppbar, binding.remoteForwardingToolbar)
-        remoteRepository.syncLegacySourcesFromClassic()
+        if (openedClassicSubSettings || remoteRepository.hasLegacyConfigToMigrate()) {
+            openedClassicSubSettings = false
+            remoteRepository.syncLegacySourcesFromClassic()
+        }
         updateSummaries()
     }
 

@@ -68,6 +68,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import org.fossify.messages.R
+import kotlinx.coroutines.launch
 import org.fossify.messages.forwarding.repository.ChannelRepository
 import org.fossify.messages.messaging.SubscriptionResolver
 import org.fossify.messages.permissions.PermissionCapability
@@ -118,7 +119,6 @@ fun RemoteControlScreen(
     var sourcePendingDelete by remember { mutableStateOf<RemoteSourceInstance?>(null) }
     var showReceiptDialog by remember { mutableStateOf(false) }
     var showHttpApiDialog by remember { mutableStateOf(false) }
-    var showKeepNumberDialog by remember { mutableStateOf(false) }
 
     val bgColor = androidx.compose.material3.MaterialTheme.colorScheme.background
     val cardColor = androidx.compose.material3.MaterialTheme.colorScheme.surface
@@ -201,27 +201,18 @@ fun RemoteControlScreen(
                             lineHeight = 16.sp,
                             color = TextSecondary
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            OutlinedButton(
-                                onClick = { showHttpApiDialog = true },
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
-                            ) {
-                                val apiOn = org.fossify.messages.remote.LocalHttpApiServer.isRunning()
-                                Text(if (apiOn) "🌐 局域网 API (运行中)" else "🌐 局域网 HTTP API", fontSize = 12.sp)
-                            }
-                            OutlinedButton(
-                                onClick = { showKeepNumberDialog = true },
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
-                            ) {
-                                val keepCount = remember(showKeepNumberDialog) {
-                                    org.fossify.messages.messaging.KeepNumberScheduler.getRules(context).count { it.enabled }
-                                }
-                                Text(if (keepCount > 0) "📅 自动保号 ($keepCount)" else "📅 周期自动保号", fontSize = 12.sp)
-                            }
+                        OutlinedButton(
+                            onClick = { showHttpApiDialog = true },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            val apiOn = org.fossify.messages.remote.LocalHttpApiServer.isRunning()
+                            Text(
+                                if (apiOn) "🌐 内置局域网 / Tailscale HTTP API（运行中）"
+                                else "🌐 配置内置局域网 / Tailscale HTTP API",
+                                fontSize = 12.sp
+                            )
                         }
                     }
                 }
@@ -353,13 +344,6 @@ fun RemoteControlScreen(
         LocalHttpApiSettingsDialog(
             context = context,
             onDismiss = { showHttpApiDialog = false }
-        )
-    }
-
-    if (showKeepNumberDialog) {
-        KeepNumberScheduleDialog(
-            context = context,
-            onDismiss = { showKeepNumberDialog = false }
         )
     }
 }
@@ -1755,15 +1739,17 @@ private fun RemoteSourceEditDialog(
 }
 
 @Composable
-private fun LocalHttpApiSettingsDialog(
+internal fun LocalHttpApiSettingsDialog(
     context: android.content.Context,
     onDismiss: () -> Unit
 ) {
     val cfg = remember { org.fossify.messages.forwarding.MultiForwardConfig(context) }
+    val scope = rememberCoroutineScope()
     var enabled by remember { mutableStateOf(cfg.localHttpApiEnabled) }
     var portText by remember { mutableStateOf(cfg.localHttpApiPort.toString()) }
     var tokenText by remember { mutableStateOf(cfg.localHttpApiToken()) }
     var showToken by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
 
     AlertDialog(
         modifier = Modifier.navigationBarsPadding(),
@@ -1821,136 +1807,52 @@ private fun LocalHttpApiSettingsDialog(
         },
         confirmButton = {
             Button(
+                enabled = !saving,
                 onClick = {
+                    if (saving) return@Button
                     val port = (portText.toIntOrNull() ?: 8787).coerceIn(1024, 65535)
                     if (enabled && tokenText.trim().length < 8) {
                         Toast.makeText(context, "开启 HTTP API 必须设置至少 8 位 Bearer Token", Toast.LENGTH_SHORT).show()
                         return@Button
                     }
-                    cfg.localHttpApiPort = port
-                    cfg.saveLocalHttpApiToken(tokenText.trim())
-                    cfg.localHttpApiEnabled = enabled
-                    if (enabled) {
-                        org.fossify.messages.services.SmsKeepAliveService.ensureStarted(context.applicationContext)
+                    if (!cfg.saveLocalHttpApiToken(tokenText.trim())) {
+                        Toast.makeText(context, "鉴权密钥加密保存失败，请检查系统安全凭据状态", Toast.LENGTH_LONG).show()
+                        return@Button
                     }
-                    org.fossify.messages.remote.LocalHttpApiServer.syncWithConfig(context.applicationContext)
-                    Toast.makeText(context, if (enabled) "HTTP API 已启动 (端口 $port)" else "HTTP API 已关闭", Toast.LENGTH_SHORT).show()
-                    onDismiss()
+                    cfg.localHttpApiPort = port
+                    cfg.localHttpApiEnabled = enabled
+                    val appCtx = context.applicationContext
+                    saving = true
+                    scope.launch {
+                        try {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                org.fossify.messages.remote.LocalHttpApiServer.syncWithConfig(appCtx)
+                            }
+                            val running = org.fossify.messages.remote.LocalHttpApiServer.isRunning()
+                            if (enabled && !running) {
+                                cfg.localHttpApiEnabled = false
+                            }
+                            org.fossify.messages.services.SmsKeepAliveService.ensureStarted(appCtx)
+                            if (enabled) {
+                                if (running) {
+                                    Toast.makeText(context, "HTTP API 已启动 (端口 $port)", Toast.LENGTH_SHORT).show()
+                                    onDismiss()
+                                } else {
+                                    Toast.makeText(context, "HTTP API 启动失败：端口 $port 可能被占用或绑定异常", Toast.LENGTH_LONG).show()
+                                }
+                            } else {
+                                Toast.makeText(context, "HTTP API 已关闭", Toast.LENGTH_SHORT).show()
+                                onDismiss()
+                            }
+                        } finally {
+                            saving = false
+                        }
+                    }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = BrandGreen)
-            ) { Text("保存") }
+            ) { Text(if (saving) "保存中…" else "保存") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
-    )
-}
-
-@Composable
-private fun KeepNumberScheduleDialog(
-    context: android.content.Context,
-    onDismiss: () -> Unit
-) {
-    var rules by remember { mutableStateOf(org.fossify.messages.messaging.KeepNumberScheduler.getRules(context)) }
-    var taskName by remember { mutableStateOf("保号定时短信") }
-    var targetNumber by remember { mutableStateOf("") }
-    var content by remember { mutableStateOf("CXLL") }
-    var simSlot by remember { mutableStateOf(0) }
-    var intervalDays by remember { mutableStateOf(30) }
-    val dateFmt = remember { SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()) }
-
-    AlertDialog(
-        modifier = Modifier.navigationBarsPadding(),
-        onDismissRequest = onDismiss,
-        title = { Text("📅 周期循环自动保号定时发信", fontWeight = FontWeight.Bold) },
-        text = {
-            Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    "专为境外卡（ClubSIM / Ultra Mobile / giffgaff）及 8 元保号副卡设计：按设定天数自动循环发信保号，发信前原子推进下次计划时间绝不双发，并自动推送回执。",
-                    fontSize = 11.5.sp,
-                    lineHeight = 16.sp,
-                    color = TextSecondary
-                )
-                if (rules.isNotEmpty()) {
-                    rules.forEach { rule ->
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(10.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f).padding(end = 6.dp)) {
-                                    Text("${rule.name} · SIM${rule.simSlotIndex + 1} → ${rule.targetNumber}", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
-                                    Text(
-                                        "每 ${rule.intervalDays} 天 · 内容「${rule.content}」· 下次：${dateFmt.format(Date(rule.nextDueAtMs))}",
-                                        fontSize = 11.sp,
-                                        color = TextSecondary
-                                    )
-                                }
-                                Switch(
-                                    checked = rule.enabled,
-                                    onCheckedChange = { checked ->
-                                        val updated = rules.map { if (it.id == rule.id) it.copy(enabled = checked) else it }
-                                        rules = updated
-                                        org.fossify.messages.messaging.KeepNumberScheduler.saveRules(context, updated)
-                                    }
-                                )
-                                TextButton(onClick = {
-                                    val updated = rules.filterNot { it.id == rule.id }
-                                    rules = updated
-                                    org.fossify.messages.messaging.KeepNumberScheduler.saveRules(context, updated)
-                                }) {
-                                    Text("删除", color = GatewayRed, fontSize = 11.sp)
-                                }
-                            }
-                        }
-                    }
-                }
-                Text("新增循环保号任务", fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                OutlinedTextField(value = taskName, onValueChange = { taskName = it }, label = { Text("任务备注名称") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = targetNumber, onValueChange = { targetNumber = it.trim() }, label = { Text("目标号码 (如 10086)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = content, onValueChange = { content = it }, label = { Text("发送短信内容") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(0 to "固定 SIM 1", 1 to "固定 SIM 2").forEach { (slot, label) ->
-                        FilterChip(selected = simSlot == slot, onClick = { simSlot = slot }, label = { Text(label, fontSize = 11.5.sp) })
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(30, 60, 90, 180).forEach { days ->
-                        FilterChip(selected = intervalDays == days, onClick = { intervalDays = days }, label = { Text("每${days}天", fontSize = 11.sp) })
-                    }
-                }
-                Button(
-                    onClick = {
-                        if (targetNumber.isBlank() || content.isBlank()) {
-                            Toast.makeText(context, "请填写目标号码与短信内容", Toast.LENGTH_SHORT).show()
-                            return@Button
-                        }
-                        val newRule = org.fossify.messages.messaging.KeepNumberRule(
-                            name = taskName.ifBlank { "保号任务" },
-                            targetNumber = targetNumber.trim(),
-                            content = content.trim(),
-                            simSlotIndex = simSlot,
-                            intervalDays = intervalDays,
-                            enabled = true,
-                            nextDueAtMs = System.currentTimeMillis() + java.util.concurrent.TimeUnit.DAYS.toMillis(intervalDays.toLong())
-                        )
-                        val updated = rules + newRule
-                        rules = updated
-                        org.fossify.messages.messaging.KeepNumberScheduler.saveRules(context, updated)
-                        targetNumber = ""
-                        Toast.makeText(context, "已添加自动保号计划", Toast.LENGTH_SHORT).show()
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = BrandGreen)
-                ) { Text("+ 添加保号计划") }
-            }
-        },
-        confirmButton = {
-            Button(onClick = onDismiss) { Text("完成") }
-        }
     )
 }
 
@@ -1964,13 +1866,23 @@ private fun ReceiptSettingsDialog(
     var enabled by remember { mutableStateOf(receiptConfig.enabled) }
     var includeDelivered by remember { mutableStateOf(receiptConfig.includeDelivered) }
     var selectedChannels by remember { mutableStateOf(receiptConfig.channels) }
+    val eligibleInstances = remember(channelInstances) {
+        channelInstances.filter { inst ->
+            !inst.id.startsWith("catalog:") &&
+                inst.channelType != org.fossify.messages.forwarding.ForwardingChannels.SMS_DIRECT &&
+                inst.channelType != org.fossify.messages.forwarding.ForwardingChannels.CHANNEL_GROUP
+        }
+    }
 
     AlertDialog(
         modifier = Modifier.navigationBarsPadding(),
         onDismissRequest = onDismiss,
         title = { Text("发送回执", fontWeight = FontWeight.Bold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -2000,16 +1912,16 @@ private fun ReceiptSettingsDialog(
                 )
 
                 Text(
-                    "企业微信、钉钉、飞书、Telegram 和 WebSocket 可原路返回；短信与邮箱来源为避免额外资费或缺少 SMTP 凭据，需选择下方普通通道接收回执。",
+                    "企业微信、钉钉、飞书、Telegram、MQTT 和 WebSocket 可原路返回；短信与邮箱来源为避免额外资费或缺少 SMTP 凭据，需选择下方网络推送通道接收回执。",
                     fontSize = 11.sp,
                     lineHeight = 16.sp,
                     color = TextSecondary
                 )
 
-                if (channelInstances.isEmpty()) {
-                    Text("尚未配置普通发送通道；短信和邮箱来源将只保留本地状态记录。", fontSize = 11.sp, color = TextSecondary)
+                if (eligibleInstances.isEmpty()) {
+                    Text("尚未配置可用的网络推送通道；短信和邮箱来源将只保留本地状态记录。", fontSize = 11.sp, color = TextSecondary)
                 } else {
-                    channelInstances.forEach { instance ->
+                    eligibleInstances.forEach { instance ->
                         val isChecked = selectedChannels.contains(instance.id) || selectedChannels.contains(instance.channelType)
                         Row(
                             modifier = Modifier

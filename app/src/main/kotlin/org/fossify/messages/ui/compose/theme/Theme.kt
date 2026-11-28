@@ -99,26 +99,60 @@ fun GatewayTheme(
     val context = androidx.compose.ui.platform.LocalContext.current
     val prefs = androidx.compose.runtime.remember(context) { context.getSharedPreferences("gateway_appearance", 0) }
     val state = androidx.compose.runtime.remember(prefs) {
-        androidx.compose.runtime.mutableStateOf(Appearance(prefs.getInt("mode", 0), prefs.getBoolean("dynamic", false),
-            prefs.getInt("accent", if (context.config.useGatewayDeveloperUi) 3 else 0), prefs.getBoolean("amoled", false), prefs.getBoolean("blur", false),
-            prefs.getInt("key_color", if (prefs.contains("accent") || !context.config.useGatewayDeveloperUi) 0 else 0xFF009688.toInt()),
-            prefs.getString("palette", "TonalSpot") ?: "TonalSpot", prefs.getBoolean("spec2025", true),
-            prefs.getBoolean("floating", true), prefs.getBoolean("material", false)))
+        val migratedV2 = prefs.getBoolean("aesthetic_v2_migrated", false)
+        val rawKeyColor = prefs.getInt("key_color", DEFAULT_AESTHETIC_KEY_COLOR)
+        val initialKeyColor = if (!migratedV2 && (rawKeyColor == 0 || rawKeyColor == 0xFF009688.toInt())) {
+            prefs.edit()
+                .putInt("key_color", DEFAULT_AESTHETIC_KEY_COLOR)
+                .putInt("accent", 0)
+                .putBoolean("aesthetic_v2_migrated", true)
+                .apply()
+            DEFAULT_AESTHETIC_KEY_COLOR
+        } else {
+            if (!migratedV2) prefs.edit().putBoolean("aesthetic_v2_migrated", true).apply()
+            rawKeyColor
+        }
+        androidx.compose.runtime.mutableStateOf(
+            Appearance(
+                mode = prefs.getInt("mode", 0),
+                dynamic = prefs.getBoolean("dynamic", false),
+                accent = prefs.getInt("accent", 0),
+                amoled = prefs.getBoolean("amoled", false),
+                blur = prefs.getBoolean("blur", false),
+                keyColor = initialKeyColor,
+                palette = prefs.getString("palette", "TonalSpot") ?: "TonalSpot",
+                spec2025 = prefs.getBoolean("spec2025", true),
+                floating = prefs.getBoolean("floating", true),
+                material = prefs.getBoolean("material", false),
+            )
+        )
     }
     val settings = state.value
     val dark = when (settings.mode) { 1 -> false; 2 -> true; else -> darkTheme }
     // Keep the saved Monet configuration, but do not apply it while its switch is off.
-    val fallbackAccent = when (settings.accent) { 1 -> Color(0xFF2962C0); 2 -> Color(0xFF8050A0); 3 -> Color(0xFFF44336); else -> if (context.config.useGatewayDeveloperUi) Color(0xFF009688) else LightPrimary }
+    val fallbackAccent = when (settings.accent) {
+        1 -> Color(0xFF0F8A5F)
+        2 -> Color(0xFF5B5BD6)
+        3 -> Color(0xFFD97706)
+        else -> Color(DEFAULT_AESTHETIC_KEY_COLOR)
+    }
     val accent = if (settings.keyColor != 0) Color(settings.keyColor) else fallbackAccent
     val base = if (settings.dynamic && Build.VERSION.SDK_INT >= 31) {
         if (dark) androidx.compose.material3.dynamicDarkColorScheme(context) else androidx.compose.material3.dynamicLightColorScheme(context)
     } else {
+        val activePrimary = if (dark) androidx.compose.ui.graphics.lerp(accent, Color.White, 0.36f) else accent
+        val activeContainer = androidx.compose.ui.graphics.lerp(accent, if (dark) Color(0xFF0F1216) else Color.White, if (dark) 0.78f else 0.88f)
+        val onActiveContainer = if (dark) androidx.compose.ui.graphics.lerp(accent, Color.White, 0.72f) else accent
         (if (dark) DarkColorScheme else LightColorScheme).copy(
-            primary = if (dark) androidx.compose.ui.graphics.lerp(accent, Color.White, 0.45f) else accent,
-            primaryContainer = androidx.compose.ui.graphics.lerp(accent, if (dark) Color.Black else Color.White, 0.85f)
+            primary = activePrimary,
+            primaryContainer = activeContainer,
+            onPrimaryContainer = onActiveContainer,
+            secondary = activePrimary,
+            secondaryContainer = activeContainer,
+            onSecondaryContainer = onActiveContainer,
         )
     }
-    val colorScheme = if (dark && settings.amoled) base.copy(background = Color.Black, surface = Color.Black) else base
+    val colorScheme = if (dark && settings.amoled) base.copy(background = Color.Black, surface = Color(0xFF0D0F12)) else base
 
     androidx.compose.runtime.CompositionLocalProvider(
         LocalAppearance provides settings,
@@ -127,7 +161,8 @@ fun GatewayTheme(
             state.value = next
             prefs.edit().putInt("mode", next.mode).putBoolean("dynamic", next.dynamic)
                 .putInt("accent", next.accent).putBoolean("amoled", next.amoled).putBoolean("blur", next.blur).putInt("key_color", next.keyColor)
-                .putString("palette", next.palette).putBoolean("spec2025", next.spec2025).putBoolean("floating", next.floating).putBoolean("material", next.material).apply()
+                .putString("palette", next.palette).putBoolean("spec2025", next.spec2025).putBoolean("floating", next.floating)
+                .putBoolean("material", next.material).putBoolean("aesthetic_v2_migrated", true).apply()
         }
     ) {
         top.yukonga.miuix.kmp.theme.MiuixTheme(
@@ -142,12 +177,31 @@ fun GatewayTheme(
             )
         ) {
             val generated = top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme
-            val neutralPage = if (dark) { if (settings.amoled) Color.Black else Color(0xFF121417) } else Color(0xFFF5F5F5)
-            val neutralCard = if (dark) Color(0xFF1E2024) else Color.White
-            val neutralText = if (dark) Color(0xFFE6E6E6) else Color(0xFF202124)
-            val useGeneratedPalette = settings.dynamic || settings.palette != "TonalSpot" || !settings.spec2025
+            val neutralPage = if (dark) {
+                if (settings.amoled) Color.Black else Color(0xFF0F1216)
+            } else {
+                Color(0xFFF4F6FA)
+            }
+            val neutralCard = if (dark) {
+                if (settings.amoled) Color(0xFF12151A) else Color(0xFF181C22)
+            } else {
+                Color.White
+            }
+            val neutralText = if (dark) Color(0xFFECF0F5) else Color(0xFF181C23)
+            val resolvedPrimary = if (settings.dynamic && Build.VERSION.SDK_INT >= 31) {
+                colorScheme.primary
+            } else if (dark) {
+                androidx.compose.ui.graphics.lerp(accent, Color.White, 0.36f)
+            } else {
+                accent
+            }
+            val resolvedContainer = androidx.compose.ui.graphics.lerp(
+                accent,
+                if (dark) Color(0xFF0F1216) else Color.White,
+                if (dark) 0.78f else 0.88f
+            )
             val miuix = generated.copy(
-                primary = if (useGeneratedPalette) generated.primary else accent,
+                primary = resolvedPrimary,
                 surface = neutralPage,
                 background = neutralPage,
                 surfaceContainer = neutralCard,
@@ -158,14 +212,18 @@ fun GatewayTheme(
             )
             top.yukonga.miuix.kmp.theme.MiuixTheme(colors = miuix) {
             MaterialTheme(colorScheme = colorScheme.copy(
-                primary = miuix.primary,
-                background = if (dark && settings.amoled) Color.Black else miuix.background,
+                primary = resolvedPrimary,
+                primaryContainer = resolvedContainer,
+                secondary = resolvedPrimary,
+                secondaryContainer = resolvedContainer,
+                background = neutralPage,
                 surface = neutralCard,
                 surfaceBright = neutralCard,
                 surfaceContainer = neutralPage,
-                onBackground = miuix.onBackground,
-                onSurface = miuix.onSurface,
-                onSurfaceVariant = if (dark) Color(0xFFBCC1C8) else Color(0xFF5F6673)
+                outlineVariant = if (dark) Color(0xFF2A313D) else Color(0xFFE4E8F0),
+                onBackground = neutralText,
+                onSurface = neutralText,
+                onSurfaceVariant = if (dark) Color(0xFF9AA3B2) else Color(0xFF5A6270)
             )) {
                 androidx.compose.runtime.CompositionLocalProvider(
                     androidx.compose.material3.LocalContentColor provides neutralText,

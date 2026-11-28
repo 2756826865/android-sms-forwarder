@@ -27,6 +27,7 @@ object KeyStoreHelper {
         runCatching { ensureMasterKey() }
     }
 
+    @Synchronized
     private fun ensureMasterKey() {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         if (!keyStore.containsAlias(KEY_ALIAS)) {
@@ -46,6 +47,7 @@ object KeyStoreHelper {
         }
     }
 
+    @Synchronized
     private fun getSecretKey(): SecretKey {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         if (!keyStore.containsAlias(KEY_ALIAS)) {

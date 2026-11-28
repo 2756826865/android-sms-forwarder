@@ -137,7 +137,7 @@ object ChannelTestSender {
                 ForwardingChannels.FEISHU_APP -> {
                     val appId = config.feishuAppId()
                     val appSecret = config.feishuAppSecret()
-                    val receiveId = config.feishuReceiveId()
+                    val receiveId = config.feishuReceiveId().trim()
                     require(appId.isNotBlank() && appSecret.isNotBlank() && receiveId.isNotBlank()) {
                         "飞书自建应用配置不完整，请先配置"
                     }
@@ -146,7 +146,8 @@ object ChannelTestSender {
                     val token = authRes.optString("tenant_access_token")
                     check(token.isNotBlank()) { authRes.optString("msg", "获取飞书 Token 失败") }
 
-                    val msgUrl = "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=open_id"
+                    val receiveIdType = MultiChannelForwardWorker.inferFeishuReceiveIdType(receiveId)
+                    val msgUrl = "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=$receiveIdType"
                     val sendPayload = JSONObject()
                         .put("receive_id", receiveId)
                         .put("msg_type", "text")
@@ -245,7 +246,8 @@ object ChannelTestSender {
                     ForwardingUrlPolicy.requireAllowed(webhook, false)
                     val payload = JSONObject().put("text", "$title\n$content")
                     if (secret.isNotBlank()) payload.put("secret", secret)
-                    postJson(webhook, payload)
+                    val res = postJson(webhook, payload)
+                    MultiChannelForwardWorker.requireTencentCloudAccepted(res)
                     "腾讯云自定义告警触发成功！"
                 }
                 ForwardingChannels.CUSTOM_WEBHOOK -> {
@@ -259,20 +261,37 @@ object ChannelTestSender {
                     "自定义 Webhook 请求已按配置判定成功，不代表终端送达。"
                 }
                 ForwardingChannels.SMS_DIRECT -> {
-                    val phone = config.smsDirectPhone()
+                    val phone = config.smsDirectPhone().trim()
                     require(phone.isNotBlank()) { "短信直发目标号码不能为空，请先配置" }
+                    val ownNumbers = buildList {
+                        add(config.simOneNumber)
+                        add(config.simTwoNumber)
+                        runCatching {
+                            org.fossify.messages.messaging.SubscriptionResolver
+                                .getActiveSubscriptionSnapshots(context)
+                                .forEach { add(it.number) }
+                        }
+                    }
+                    require(!SmsDirectBillingPolicy.isSelfNumber(phone, ownNumbers)) {
+                        "短信直发测试目标不能是本机 SIM 卡号码，请填写其他接收手机号以防双卡回环扣费"
+                    }
                     val mode = config.smsDirectSimMode
                     require(mode in 1..2) { "测试没有接收卡信息，请先选择固定 SIM1 或 SIM2" }
                     val resolved = org.fossify.messages.messaging.SubscriptionResolver.resolve(context,
                         org.fossify.messages.messaging.SimResolutionRequest(explicitSlotIndex = mode - 1, allowFallback = false))
                     require(resolved.resolvedSubscriptionId >= 0) { "指定卡不可用或缺少电话权限，已停止发送" }
+                    val testBody = "$title $content"
+                    SmsDirectSendGuard.recordOutboundContent(testBody, "sms-direct-test", context = context)
                     context.sendMessageCompat(
-                        text = "$title $content",
+                        text = testBody,
                         addresses = listOf(phone),
                         subId = resolved.resolvedSubscriptionId,
                         attachments = emptyList(),
                         propagateErrors = true,
-                        triggerType = org.fossify.messages.models.SmsSendTriggerType.SMS_DIRECT_TEST
+                        triggerType = org.fossify.messages.models.SmsSendTriggerType.SMS_DIRECT_TEST,
+                        beforeBillableSubmit = { _ ->
+                            SmsDirectSendGuard.recordOutboundContent(testBody, "sms-direct-test", context = context)
+                        }
                     )
                     "测试短信已提交，实际发送结果请查看发送记录。"
                 }
@@ -308,7 +327,7 @@ object ChannelTestSender {
                     val serverUrl = config.gotifyServerUrl().trim().trimEnd('/')
                     val token = config.gotifyToken()
                     require(serverUrl.isNotBlank() && token.isNotBlank()) { "Gotify URL 或 Token 不能为空" }
-                    ForwardingUrlPolicy.requireAllowed(serverUrl, serverUrl.startsWith("http://"))
+                    ForwardingUrlPolicy.requireAllowed(serverUrl, config.gotifyAllowHttp)
                     val res = postJson(
                         "$serverUrl/message?token=${URLEncoder.encode(token.trim(), "UTF-8")}",
                         JSONObject().put("title", title).put("message", content).put("priority", 5)
@@ -495,7 +514,7 @@ object ChannelTestSender {
                 ForwardingChannels.FEISHU_APP -> {
                     val appId = instance.optString("appId")
                     val appSecret = instance.optString("appSecret")
-                    val receiveId = instance.optString("receiveId")
+                    val receiveId = instance.optString("receiveId").trim()
                     require(appId.isNotBlank() && appSecret.isNotBlank() && receiveId.isNotBlank()) {
                         "飞书自建应用配置不完整，请先配置"
                     }
@@ -504,7 +523,8 @@ object ChannelTestSender {
                     val token = authRes.optString("tenant_access_token")
                     check(token.isNotBlank()) { authRes.optString("msg", "获取飞书 Token 失败") }
 
-                    val msgUrl = "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=open_id"
+                    val receiveIdType = MultiChannelForwardWorker.inferFeishuReceiveIdType(receiveId)
+                    val msgUrl = "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=$receiveIdType"
                     val sendPayload = JSONObject()
                         .put("receive_id", receiveId)
                         .put("msg_type", "text")
@@ -557,7 +577,8 @@ object ChannelTestSender {
                     val server = instance.optString("serverUrl").trim().trimEnd('/')
                     val key = instance.optString("deviceKey").trim()
                     require(server.isNotBlank() && key.isNotBlank()) { "Bark URL 或 DeviceKey 不能为空，请先配置" }
-                    ForwardingUrlPolicy.requireAllowed(server.trim().trimEnd('/'), server.startsWith("http://"))
+                    val allowHttp = instance.optBoolean("allowHttp", server.startsWith("http://", ignoreCase = true))
+                    ForwardingUrlPolicy.requireAllowed(server.trim().trimEnd('/'), allowHttp)
                     val url = "$server/${URLEncoder.encode(key, "UTF-8")}"
                     val payload = JSONObject().put("title", title).put("body", content)
                     val level = instance.optString("level", "active").trim()
@@ -604,7 +625,8 @@ object ChannelTestSender {
                     ForwardingUrlPolicy.requireAllowed(webhook, false)
                     val payload = JSONObject().put("text", "$title\n$content")
                     if (secret.isNotBlank()) payload.put("secret", secret)
-                    postJson(webhook, payload)
+                    val res = postJson(webhook, payload)
+                    MultiChannelForwardWorker.requireTencentCloudAccepted(res)
                     "腾讯云自定义告警触发成功！"
                 }
                 ForwardingChannels.CUSTOM_WEBHOOK -> {
@@ -624,7 +646,8 @@ object ChannelTestSender {
                     val serverUrl = instance.optString("serverUrl").trim().trimEnd('/')
                     val token = instance.optString("token")
                     require(serverUrl.isNotBlank() && token.isNotBlank()) { "Gotify URL 或 Token 不能为空" }
-                    ForwardingUrlPolicy.requireAllowed(serverUrl, serverUrl.startsWith("http://"))
+                    val allowHttp = instance.optBoolean("allowHttp", serverUrl.startsWith("http://", ignoreCase = true))
+                    ForwardingUrlPolicy.requireAllowed(serverUrl, allowHttp)
                     val res = postJson(
                         "$serverUrl/message?token=${URLEncoder.encode(token.trim(), "UTF-8")}",
                         JSONObject().put("title", title).put("message", content).put("priority", 5)
@@ -732,20 +755,37 @@ object ChannelTestSender {
                     "Server酱³ 服务端已受理，请检查客户端通知。"
                 }
                 ForwardingChannels.SMS_DIRECT -> {
-                    val phone = instance.optString("phone")
+                    val phone = instance.optString("phone").trim()
                     require(phone.isNotBlank()) { "短信直发目标号码不能为空，请先配置" }
+                    val ownNumbers = buildList {
+                        add(config.simOneNumber)
+                        add(config.simTwoNumber)
+                        runCatching {
+                            org.fossify.messages.messaging.SubscriptionResolver
+                                .getActiveSubscriptionSnapshots(context)
+                                .forEach { add(it.number) }
+                        }
+                    }
+                    require(!SmsDirectBillingPolicy.isSelfNumber(phone, ownNumbers)) {
+                        "短信直发测试目标不能是本机 SIM 卡号码，请填写其他接收手机号以防双卡回环扣费"
+                    }
                     val mode = instance.optInt("simMode", config.smsDirectSimMode)
                     require(mode in 1..2) { "测试没有接收卡信息，请先选择固定 SIM1 或 SIM2" }
                     val resolved = org.fossify.messages.messaging.SubscriptionResolver.resolve(context,
                         org.fossify.messages.messaging.SimResolutionRequest(explicitSlotIndex = mode - 1, allowFallback = false))
                     require(resolved.resolvedSubscriptionId >= 0) { "指定卡不可用或缺少电话权限，已停止发送" }
+                    val testBody = "$title $content"
+                    SmsDirectSendGuard.recordOutboundContent(testBody, "sms-direct-test", context = context)
                     context.sendMessageCompat(
-                        text = "$title $content",
+                        text = testBody,
                         addresses = listOf(phone),
                         subId = resolved.resolvedSubscriptionId,
                         attachments = emptyList(),
                         propagateErrors = true,
-                        triggerType = org.fossify.messages.models.SmsSendTriggerType.SMS_DIRECT_TEST
+                        triggerType = org.fossify.messages.models.SmsSendTriggerType.SMS_DIRECT_TEST,
+                        beforeBillableSubmit = { _ ->
+                            SmsDirectSendGuard.recordOutboundContent(testBody, "sms-direct-test", context = context)
+                        }
                     )
                     "测试短信已提交，实际发送结果请查看发送记录。"
                 }
@@ -842,15 +882,16 @@ object ChannelTestSender {
         val successRule = WebhookSuccessRule(successMode, successField, successValue)
         successRule.validate()
         val normalizedUrl = url.trim()
-        ForwardingUrlPolicy.requireAllowed(normalizedUrl, normalizedUrl.startsWith("http://", ignoreCase = true))
+        val allowPrivateHttp = normalizedUrl.startsWith("http://", ignoreCase = true)
         val method = methodValue.trim().uppercase().ifBlank { "POST" }
         require(method in setOf("GET", "POST", "PUT")) { "请求方式仅支持 GET、POST 或 PUT" }
         val contentType = contentTypeValue.trim().ifBlank { "application/json" }
-        fun urlEncoded(value: String): String = URLEncoder.encode(value, "UTF-8")
+        fun percentEncoded(value: String): String = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+        fun formEncoded(value: String): String = URLEncoder.encode(value, "UTF-8")
         fun encoded(value: String): String = when {
-            method == "GET" -> urlEncoded(value)
+            method == "GET" -> percentEncoded(value)
             contentType.contains("json", ignoreCase = true) -> JSONObject.quote(value).removeSurrounding("\"")
-            contentType.contains("x-www-form-urlencoded", ignoreCase = true) -> urlEncoded(value)
+            contentType.contains("x-www-form-urlencoded", ignoreCase = true) -> formEncoded(value)
             else -> value
         }
         val simText = config.simOneLabel.ifBlank { "SIM1 · 中国移动（模拟）" }
@@ -858,12 +899,13 @@ object ChannelTestSender {
         val renderedBaseUrl = WebhookTemplateRenderer.render(
             normalizedUrl,
             mapOf(
-                "title" to urlEncoded(title), "msg" to urlEncoded(content),
-                "from" to urlEncoded("10086"), "time" to urlEncoded(time),
-                "sim" to urlEncoded(simText), "sim_slot" to urlEncoded("SIM1"),
-                "receiver" to urlEncoded(receiverText)
+                "title" to percentEncoded(title), "msg" to percentEncoded(content),
+                "from" to percentEncoded("10086"), "time" to percentEncoded(time),
+                "sim" to percentEncoded(simText), "sim_slot" to percentEncoded("SIM1"),
+                "receiver" to percentEncoded(receiverText)
             )
         )
+        ForwardingUrlPolicy.requireAllowed(renderedBaseUrl, allowPrivateHttp)
         val effectiveTemplate = if (method == "GET" &&
             (template.isBlank() || template.trim() == MultiForwardConfig.DEFAULT_CUSTOM_WEBHOOK_BODY)
         ) {
@@ -881,7 +923,9 @@ object ChannelTestSender {
             )
         )
         val requestUrl = if (method == "GET" && body.isNotBlank()) {
-            WebhookRequestUrl.appendQuery(renderedBaseUrl, body)
+            WebhookRequestUrl.appendQuery(renderedBaseUrl, body).also {
+                ForwardingUrlPolicy.requireAllowed(it, allowPrivateHttp)
+            }
         } else renderedBaseUrl
         val customHeaders = LinkedHashMap<String, String>()
         customHeaders["Accept"] = "application/json, text/plain, */*"
@@ -921,8 +965,10 @@ object ChannelTestSender {
             "http://${serverUrl.removePrefix("ws://")}"
         }
         ForwardingUrlPolicy.requireAllowed(policyUrl, serverUrl.startsWith("ws://"))
-        val latch = CountDownLatch(1)
+        val openLatch = CountDownLatch(1)
+        val closeLatch = CountDownLatch(1)
         val sent = AtomicBoolean(false)
+        val closedCleanly = AtomicBoolean(false)
         val failure = AtomicReference<Throwable?>(null)
         val client = ForwardingHttpClient.webSocketClient(connectTimeoutSec = 8L, readTimeoutSec = 10L)
         val request = Request.Builder().url(serverUrl).apply {
@@ -933,21 +979,53 @@ object ChannelTestSender {
         }.build()
         val ws = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                sent.set(webSocket.send(payload.toString()))
+                val queued = webSocket.send(payload.toString())
+                sent.set(queued)
+                openLatch.countDown()
+                if (!queued) {
+                    webSocket.cancel()
+                    closeLatch.countDown()
+                    return
+                }
                 webSocket.close(1000, "test sent")
-                latch.countDown()
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(code, reason)
+                closedCleanly.set(true)
+                closeLatch.countDown()
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                closedCleanly.set(true)
+                closeLatch.countDown()
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                failure.set(t)
-                latch.countDown()
+                if (!closedCleanly.get()) {
+                    failure.compareAndSet(null, t)
+                }
+                openLatch.countDown()
+                closeLatch.countDown()
             }
         })
-        val completed = latch.await(10, TimeUnit.SECONDS)
-        if (!completed) ws.cancel()
-        check(completed) { "WebSocket 连接超时" }
+        val connected = openLatch.await(8, TimeUnit.SECONDS)
+        if (!connected) {
+            ws.cancel()
+            failure.get()?.let { throw it }
+            error("WebSocket 连接超时")
+        }
         failure.get()?.let { throw it }
         check(sent.get()) { "WebSocket 测试消息发送失败" }
+        val closeCompleted = closeLatch.await(3, TimeUnit.SECONDS)
+        if (!closeCompleted) {
+            val remaining = ws.queueSize()
+            ws.cancel()
+            failure.get()?.let { throw it }
+            check(remaining == 0L) { "WebSocket 测试消息发送超时" }
+        } else {
+            failure.get()?.let { throw it }
+        }
     }
 
     private fun sendEmailTest(

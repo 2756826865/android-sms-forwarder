@@ -354,8 +354,12 @@ object SubscriptionResolver {
             }
         }
 
-        // Level 5: 系统默认短信卡 (仅在无明确指定卡槽或卡号时命中)
-        val hasExplicitRequest = request.explicitSubId != null || request.explicitSlotIndex != null || request.configuredMode != null
+        // Level 5: 系统默认短信卡 (在无明确指定卡槽/卡号，或跟随接收模式但缺少有效 receivedSubId 时命中)
+        val followReceiveMissingSub = request.configuredMode == MODE_FOLLOW_RECEIVE &&
+            (request.receivedSubId == null || request.receivedSubId < 0)
+        val hasExplicitRequest = (request.explicitSubId != null && request.explicitSubId >= 0) ||
+            request.explicitSlotIndex != null ||
+            (request.configuredMode != null && !followReceiveMissingSub)
         if (!hasExplicitRequest && defaultSmsSubId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
             val defaultCard = sortedActives.find { it.subscriptionId == defaultSmsSubId }
             if (defaultCard != null) {

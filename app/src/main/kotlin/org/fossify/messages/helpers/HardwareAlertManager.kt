@@ -42,14 +42,15 @@ object HardwareAlertManager {
     private const val SIM_DEBOUNCE_MINUTES = 5L
     private const val SIM_ALERT_COOLDOWN_MS = 6 * 3600_000L
 
-    fun onPowerDisconnected(context: Context) {
+    fun onPowerDisconnected(context: Context, scheduleVerifyIfNeeded: Boolean = false) {
         val appContext = context.applicationContext
         if (!Config(appContext).enablePowerDisconnectReminder) return
         val req = OneTimeWorkRequestBuilder<PowerDisconnectVerifyWorker>()
             .setInitialDelay(POWER_DEBOUNCE_MINUTES, TimeUnit.MINUTES)
             .build()
+        val policy = if (scheduleVerifyIfNeeded) ExistingWorkPolicy.KEEP else ExistingWorkPolicy.REPLACE
         WorkManager.getInstance(appContext)
-            .enqueueUniqueWork(WORK_POWER_VERIFY, ExistingWorkPolicy.REPLACE, req)
+            .enqueueUniqueWork(WORK_POWER_VERIFY, policy, req)
     }
 
     fun onPowerConnected(context: Context) {
@@ -98,9 +99,12 @@ object HardwareAlertManager {
         val current = detectPresentSimSlots(appContext)
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putStringSet(KEY_KNOWN_SIM_SLOTS, current.map(Int::toString).toSet())
-            .remove("${KEY_SIM_LAST_ALERT_PREFIX}0")
-            .remove("${KEY_SIM_LAST_ALERT_PREFIX}1")
+            .apply {
+                putStringSet(KEY_KNOWN_SIM_SLOTS, current.map(Int::toString).toSet())
+                for (slot in 0..3) {
+                    remove("$KEY_SIM_LAST_ALERT_PREFIX$slot")
+                }
+            }
             .apply()
     }
 
@@ -141,10 +145,14 @@ object HardwareAlertManager {
         val cfg = Config(appContext)
         if (cfg.enablePowerDisconnectReminder) {
             val plugged = isPowerPlugged(appContext)
-            if (!plugged) onPowerDisconnected(appContext) else onPowerConnected(appContext)
+            if (!plugged) {
+                onPowerDisconnected(appContext, scheduleVerifyIfNeeded = true)
+            } else {
+                onPowerConnected(appContext)
+            }
         }
         if (cfg.enableSimHealthAlert) {
-            checkAndDispatchSimHealthNow(appContext)
+            onSimStateChanged(appContext)
         }
     }
 
@@ -217,7 +225,7 @@ object HardwareAlertManager {
     private fun detectPresentSimSlots(context: Context): Set<Int> {
         val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return emptySet()
         val result = mutableSetOf<Int>()
-        val slotCount = runCatching { tm.activeModemCount.coerceIn(1, 2) }.getOrDefault(2)
+        val slotCount = runCatching { maxOf(tm.activeModemCount, 2).coerceAtMost(4) }.getOrDefault(2)
         for (slot in 0 until slotCount) {
             val simState = runCatching { tm.getSimState(slot) }.getOrDefault(TelephonyManager.SIM_STATE_UNKNOWN)
             if (simState == TelephonyManager.SIM_STATE_READY) {
@@ -231,7 +239,7 @@ object HardwareAlertManager {
             runCatching {
                 val sm = context.getSystemService(SubscriptionManager::class.java)
                 sm?.activeSubscriptionInfoList?.forEach { info ->
-                    if (info.simSlotIndex in 0..1) result += info.simSlotIndex
+                    if (info.simSlotIndex in 0 until slotCount) result += info.simSlotIndex
                 }
             }
         }

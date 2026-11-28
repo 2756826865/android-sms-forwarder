@@ -16,8 +16,9 @@ class BatteryQueryTests(unittest.TestCase):
     def setUp(self):
         self.db = sqlite3.connect(':memory:')
         self.db.executescript('''
-            CREATE TABLE messages(id INTEGER PRIMARY KEY, thread_id INTEGER,
-                date INTEGER, is_scheduled INTEGER, body TEXT);
+            CREATE TABLE messages(id INTEGER NOT NULL, thread_id INTEGER,
+                date INTEGER, is_scheduled INTEGER, is_mms INTEGER NOT NULL DEFAULT 0,
+                body TEXT, PRIMARY KEY(id, is_mms));
             CREATE INDEX messages_thread_date ON messages(thread_id, date);
             CREATE TABLE conversations(thread_id INTEGER PRIMARY KEY);
         ''')
@@ -25,9 +26,9 @@ class BatteryQueryTests(unittest.TestCase):
     def tearDown(self):
         self.db.close()
 
-    def add(self, ident, thread, date, scheduled=0):
-        self.db.execute('INSERT INTO messages VALUES(?,?,?,?,?)',
-                        (ident, thread, date, scheduled, 'message'))
+    def add(self, ident, thread, date, scheduled=0, is_mms=0):
+        self.db.execute('INSERT INTO messages VALUES(?,?,?,?,?,?)',
+                        (ident, thread, date, scheduled, is_mms, 'message'))
 
     def test_missing_threads_only_and_latest_message(self):
         self.db.execute('INSERT INTO conversations VALUES(10)')
@@ -55,8 +56,8 @@ class BatteryQueryTests(unittest.TestCase):
 
     def test_large_history_returns_only_missing_thread_summary(self):
         self.db.execute('INSERT INTO conversations VALUES(10)')
-        self.db.executemany('INSERT INTO messages VALUES(?,?,?,?,?)',
-                            ((i, 10, i, 0, 'x' * 100) for i in range(1, 10001)))
+        self.db.executemany('INSERT INTO messages VALUES(?,?,?,?,?,?)',
+                            ((i, 10, i, 0, 0, 'x' * 100) for i in range(1, 10001)))
         self.add(10001, 20, 20000)
         rows = self.db.execute(query_for('getLatestMessagesWithoutConversation')).fetchall()
         self.assertEqual(len(rows), 1)

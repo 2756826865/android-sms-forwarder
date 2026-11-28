@@ -7,6 +7,7 @@ import org.fossify.commons.dialogs.RadioGroupDialog
 import org.fossify.commons.extensions.toast
 import org.fossify.commons.extensions.viewBinding
 import org.fossify.commons.helpers.NavigationIcon
+import org.fossify.commons.helpers.ensureBackgroundThread
 import org.fossify.commons.models.RadioItem
 import org.fossify.messages.R
 import org.fossify.messages.databinding.ActivitySettingsBinding
@@ -19,6 +20,9 @@ import org.fossify.messages.helpers.HOME_LIST_DENSITY_6
 import org.fossify.messages.helpers.HOME_LIST_DENSITY_8
 import org.fossify.messages.helpers.liveisland.LiveIslandCoordinator
 import org.fossify.messages.helpers.refreshConversations
+import org.fossify.messages.helpers.syncSmsHistory
+import org.fossify.messages.models.Events
+import org.greenrobot.eventbus.EventBus
 
 class SettingsActivity : SimpleActivity() {
     private val binding by viewBinding(ActivitySettingsBinding::inflate)
@@ -165,7 +169,18 @@ class SettingsActivity : SimpleActivity() {
                 .setMessage(R.string.settings_sync_confirm)
                 .setPositiveButton(R.string.resync_all_messages) { _, _ ->
                     config.fullHistorySyncedV2 = false
-                    refreshConversations()
+                    val appContext = applicationContext
+                    val hasSubscriber = EventBus.getDefault()
+                        .hasSubscriberForEvent(Events.RefreshConversations::class.java)
+                    if (hasSubscriber) {
+                        refreshConversations()
+                    }
+                    ensureBackgroundThread {
+                        appContext.syncSmsHistory("settings_resync_all")
+                        if (EventBus.getDefault().hasSubscriberForEvent(Events.RefreshConversations::class.java)) {
+                            refreshConversations()
+                        }
+                    }
                     toast(R.string.resync_started)
                 }
                 .setNegativeButton(android.R.string.cancel, null)

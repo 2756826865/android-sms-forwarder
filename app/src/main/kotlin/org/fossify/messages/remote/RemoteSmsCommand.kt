@@ -16,10 +16,8 @@ import org.fossify.messages.remote.RemoteControlPendingReceipt
 import org.fossify.messages.remote.RemoteControlReceiptForwarder
 import org.fossify.messages.messaging.SimSendResolver
 import org.fossify.messages.forwarding.MultiForwardConfig
+import org.fossify.messages.forwarding.SmsDirectSendGuard
 import org.fossify.messages.helpers.RemoteCommandRepository
-import org.fossify.messages.models.RemoteCommandContext
-import org.fossify.messages.models.RemoteCommandSourceType
-import org.fossify.messages.models.RemoteCommandType
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -45,9 +43,11 @@ class RemoteSmsCommandConfig(
         get() = prefs.getString(KEY_AUTHORIZED_NUMBERS, "").orEmpty()
         set(value) = prefs.edit().putString(
             KEY_AUTHORIZED_NUMBERS,
-            value.lineSequence()
-                .map { line -> NumberMatcher.normalizeWhitelistEntry(line) }
+            value.split('\n', '\r', ',', ';', '，', '；')
+                .asSequence()
+                .map { entry -> NumberMatcher.normalizeWhitelistEntry(entry) }
                 .filter { it.isNotBlank() }
+                .distinct()
                 .joinToString("\n")
         ).apply()
 
@@ -179,18 +179,6 @@ class RemoteSmsCommandConfig(
         get() = prefs.getString(KEY_CUSTOM_PREFIX, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_CUSTOM_PREFIX, value.trim()).apply()
 
-    /**
-     * 历史短信指令请求者号码集合（用于存量来源的名单自动回填）。
-     *
-     * 数据源是限流记录：[markExecution] 在每次成功执行的短信指令后，以
-     * `rate_<normalized>` 为 key 落一条记录，其中号码已由 [NumberMatcher.normalize] 处理，
-     * 因此可直接作为白名单条目使用，无需二次清洗。
-     *
-     * 注意：只有短信来源会产生该记录（[markExecution] 只在短信路径被调用），
-     * 钉钉/飞书/企微/WebSocket 来源取不到历史发件人。
-     *
-     * @return 归一化后的历史发件人号码集合；无任何记录或读取失败时返回空集。
-     */
     fun knownRequesters(): Set<String> {
         val keys = runCatching { prefs.all?.keys }.getOrNull() ?: return emptySet()
         return keys
@@ -352,7 +340,8 @@ object RemoteSmsCommandProcessor {
         val matchingSources = smsSources
             .mapNotNull { source ->
                 val prefix = source.customCommandPrefix.ifBlank { config.customPrefix }
-                val matched = RemoteSmsCommand.parse(body, prefix) != null || RemoteQueryExecutor.parseQuery(body) != null
+                val matched = RemoteSmsCommand.parse(body, prefix) != null ||
+                    RemoteQueryExecutor.parseQuery(body, prefix) != null
                 if (matched) source to prefix else null
             }
             .sortedByDescending { (_, prefix) -> prefix.length }
@@ -362,7 +351,8 @@ object RemoteSmsCommandProcessor {
             ?: matchingSources.firstOrNull()?.first
 
         val legacyPrefix = config.customPrefix
-        val legacySyntaxMatched = RemoteSmsCommand.parse(body, legacyPrefix) != null || RemoteQueryExecutor.parseQuery(body) != null
+        val legacySyntaxMatched = RemoteSmsCommand.parse(body, legacyPrefix) != null ||
+            RemoteQueryExecutor.parseQuery(body, legacyPrefix) != null
         // 非指令内容立即放行走普通短信转发；存在实例时只采用实例自己的前缀。
         if (selectedSource == null && (smsSources.isNotEmpty() || !legacySyntaxMatched)) return false
         if (!allowExecution) {
@@ -502,10 +492,14 @@ class RemoteSmsCommandWorker(appContext: Context, params: WorkerParameters) : Co
             SOURCE_TELEGRAM -> org.fossify.messages.models.SmsSendTriggerType.REMOTE_TELEGRAM_COMMAND
             SOURCE_WEBSOCKET -> org.fossify.messages.models.SmsSendTriggerType.REMOTE_WEBSOCKET_COMMAND
             SOURCE_WECOM -> org.fossify.messages.models.SmsSendTriggerType.REMOTE_WECOM_COMMAND
+            SOURCE_MQTT, "mqtt" -> runCatching {
+                org.fossify.messages.models.SmsSendTriggerType.valueOf("REMOTE_MQTT_COMMAND")
+            }.getOrDefault(org.fossify.messages.models.SmsSendTriggerType.REMOTE_WEBSOCKET_COMMAND)
             else -> org.fossify.messages.models.SmsSendTriggerType.REMOTE_SMS_COMMAND
         }
         val registeredReceiptIds = mutableListOf<Long>()
         return runCatching {
+            SmsDirectSendGuard.recordOutboundContent(content, "remote-command")
             val uris = applicationContext.messagingUtils.sendSmsMessage(
                 text = content,
                 addresses = setOf(target),
@@ -614,3 +608,4 @@ const val SOURCE_EMAIL = "邮箱远程指令"
 const val SOURCE_TELEGRAM = "Telegram远程指令"
 const val SOURCE_WEBSOCKET = "WebSocket远程指令"
 const val SOURCE_WECOM = "企业微信远程指令"
+const val SOURCE_MQTT = "MQTT远程指令"

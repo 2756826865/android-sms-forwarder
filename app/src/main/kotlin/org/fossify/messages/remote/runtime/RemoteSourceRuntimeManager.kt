@@ -21,20 +21,18 @@ import org.fossify.messages.remote.repository.RemoteSourceType
 
 /**
  * 远程指令来源唯一运行时管理器
- *
- * 核心架构原则：
- * 1. RemoteSourceRepository 是唯一事实源（不依赖旧版扁平布尔开关）；
- * 2. 统一管理多来源、多实例的底层网络长连接/轮询生命周期；
- * 3. 前台 Service 仅作为 Android 前台保活与通知载体，不重复创建网络客户端；
- * 4. 精准根据 sourceInstanceId 路由执行与原路回执，禁止跨实例回退；
- * 5. 动态响应实例的新增、修改、启用、禁用与删除。
  */
 class RemoteSourceRuntimeManager private constructor(private val appContext: Context) {
     private val networkMonitor = RemoteNetworkMonitor(appContext) { networkChanged() }
 
     @Synchronized
     private fun networkChanged() {
+        var needsResync = false
         for (handle in runningHandles.values.toList()) {
+            if (handle is RuntimeHandle.WeCom && handle.client.isStopped) {
+                needsResync = true
+                continue
+            }
             if (!isHandleActive(handle)) continue
             when (handle) {
                 is RuntimeHandle.Telegram -> handle.poller.onNetworkChanged()
@@ -48,6 +46,9 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
                 is RuntimeHandle.Passive -> Unit
             }
         }
+        if (needsResync) {
+            sync(startForegroundServices = false)
+        }
     }
 
     private val whitelistReplies = BotWhitelistReplyLimiter()
@@ -55,6 +56,12 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
         1, 1, 30, java.util.concurrent.TimeUnit.SECONDS,
         java.util.concurrent.ArrayBlockingQueue<Runnable>(32),
         java.util.concurrent.ThreadFactory { task -> Thread(task, "bot-whitelist-reply").apply { isDaemon = true } },
+    ).apply { allowCoreThreadTimeOut(true) }
+
+    private val botCommandExecutor = java.util.concurrent.ThreadPoolExecutor(
+        1, 4, 30, java.util.concurrent.TimeUnit.SECONDS,
+        java.util.concurrent.ArrayBlockingQueue<Runnable>(64),
+        java.util.concurrent.ThreadFactory { task -> Thread(task, "bot-remote-cmd").apply { isDaemon = true } },
     ).apply { allowCoreThreadTimeOut(true) }
 
     data class WeComPushResult(
@@ -136,7 +143,6 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
 
     private val runningHandles = ConcurrentHashMap<String, RuntimeHandle>()
 
-    /** 计算实例配置的特征指纹，用于检测配置是否被用户修改 */
     private fun computeConfigFingerprint(instance: RemoteSourceInstance): String {
         return "${instance.type.name}#${instance.configJson}#${instance.customCommandPrefix}#" +
             "${instance.whitelistEnabled}#" +
@@ -147,14 +153,6 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
             "${instance.hourlyLimit}#${instance.dailyLimit}"
     }
 
-    /**
-     * 同步并启动/停止所有远程来源实例
-     *
-     * 1. 停止已被禁用或删除的实例；
-     * 2. 对已在运行但配置发生变化的实例，执行热重启（先 stopSource 再 startSource）；
-     * 3. 启动新启用的实例；
-     * 4. 联动前台守护服务状态。
-     */
     @Synchronized
     fun sync(startForegroundServices: Boolean = true) {
         val repo = RemoteSourceRepository.getInstance(appContext)
@@ -170,14 +168,16 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
             )
         }
 
-        // 1. 检查已运行的实例：如果已禁用/删除，或者配置发生变更，则先停止旧实例
-        runningHandles.entries.forEach { (runningId, handle) ->
+        // 1. 检查已运行的实例：如果已禁用/删除、底层长连接已因踢线停止，或者配置发生变更，则先停止旧实例
+        runningHandles.entries.toList().forEach { (runningId, handle) ->
             val currentInstance = runnableMap[runningId]
+            val clientSelfStopped = (handle is RuntimeHandle.WeCom && handle.client.isStopped) || handle.isStopped.get()
             if (currentInstance == null) {
-                // 已被禁用或删除
+                stopSource(runningId)
+            } else if (clientSelfStopped) {
+                Log.i(TAG, "Client for instance $runningId stopped internally, cleaning up for restart...")
                 stopSource(runningId)
             } else if (handle.configFingerprint != computeConfigFingerprint(currentInstance)) {
-                // 用户修改了 Token / URL / 账号 / 白名单等配置，停止旧实例以便重新创建连接
                 Log.i(TAG, "Config changed for instance $runningId, stopping for reload...")
                 stopSource(runningId)
             }
@@ -195,7 +195,6 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
         if (startForegroundServices) syncForegroundServices()
     }
 
-    /** 启动指定来源实例 */
     @Synchronized
     fun startSource(instance: RemoteSourceInstance) {
         if (!instance.enabled || !instance.hasValidCredentials()) return
@@ -216,11 +215,11 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
                 val poller = TelegramRemotePoller(
                     context = appContext,
                     sourceInstanceId = instance.id,
-                        isCurrent = { handleRef?.let(::isHandleActive) == true },
-                        onStatus = { status ->
-                            if (handleRef?.let(::isHandleActive) != true)
-                                return@TelegramRemotePoller
-                            MultiForwardConfig(appContext).appendTelegramRemoteLog("[${instance.name}] $status")
+                    isCurrent = { handleRef?.let(::isHandleActive) == true },
+                    onStatus = { status ->
+                        if (handleRef?.let(::isHandleActive) != true)
+                            return@TelegramRemotePoller
+                        MultiForwardConfig(appContext).appendTelegramRemoteLog("[${instance.name}] $status")
                     }
                 )
                 val handle = RuntimeHandle.Telegram(instance.id, fingerprint, poller)
@@ -256,20 +255,24 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
                         onCommand = { cmd ->
                             val currentHandle = handleRef ?: return@DingTalkStreamClient
                             if (!isHandleActive(currentHandle)) return@DingTalkStreamClient
-                            val envelope = org.fossify.messages.remote.RemoteCommandEnvelope(
-                                sourceType = RemoteSourceType.DINGTALK,
-                                sourceInstanceId = instance.id,
-                                sourceMessageKey = cmd.messageId,
-                                senderId = cmd.senderId,
-                                senderName = cmd.senderNick,
-                                groupId = cmd.conversationId.takeIf { cmd.conversationType == "2" }.orEmpty(),
-                                rawContent = cmd.rawContent,
-                                isMentioned = cmd.isMentioned,
-                                receivedAt = cmd.createdAt.takeIf { it > 0L } ?: System.currentTimeMillis(),
-                                extraMeta = mapOf("receiptTarget" to cmd.sessionWebhook)
-                            )
-                            val result = org.fossify.messages.remote.RemoteCommandProcessor.process(appContext, envelope)
-                            handleBotCommandOutcome(currentHandle, instance.name, cmd.sessionWebhook, result)
+                            dispatchBotCommandAsync {
+                                if (!isHandleActive(currentHandle)) return@dispatchBotCommandAsync
+                                val groupId = cmd.conversationId.takeIf { cmd.conversationType == "2" }.orEmpty()
+                                val envelope = org.fossify.messages.remote.RemoteCommandEnvelope(
+                                    sourceType = RemoteSourceType.DINGTALK,
+                                    sourceInstanceId = instance.id,
+                                    sourceMessageKey = cmd.messageId,
+                                    senderId = cmd.senderId,
+                                    senderName = cmd.senderNick,
+                                    groupId = groupId,
+                                    rawContent = cmd.rawContent,
+                                    isMentioned = cmd.isMentioned,
+                                    receivedAt = cmd.createdAt.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                                    extraMeta = mapOf("receiptTarget" to cmd.sessionWebhook)
+                                )
+                                val result = org.fossify.messages.remote.RemoteCommandProcessor.process(appContext, envelope)
+                                handleBotCommandOutcome(currentHandle, instance.name, cmd.messageId, groupId, cmd.senderId, cmd.sessionWebhook, result)
+                            }
                         },
                         onStatus = { status ->
                             val currentHandle = handleRef ?: return@DingTalkStreamClient
@@ -306,24 +309,28 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
                         onCommand = { cmd ->
                             val currentHandle = handleRef ?: return@FeishuStreamClient
                             if (!isHandleActive(currentHandle)) return@FeishuStreamClient
-                            val receiptTarget = if (cmd.chatId.isNotBlank()) {
-                                "chat_id:${cmd.chatId}"
-                            } else {
-                                "${cmd.senderIdType}:${cmd.senderId}"
+                            dispatchBotCommandAsync {
+                                if (!isHandleActive(currentHandle)) return@dispatchBotCommandAsync
+                                val receiptTarget = if (cmd.chatId.isNotBlank()) {
+                                    "chat_id:${cmd.chatId}"
+                                } else {
+                                    "${cmd.senderIdType}:${cmd.senderId}"
+                                }
+                                val groupId = cmd.chatId.takeIf { cmd.chatType == "group" }.orEmpty()
+                                val envelope = org.fossify.messages.remote.RemoteCommandEnvelope(
+                                    sourceType = RemoteSourceType.FEISHU,
+                                    sourceInstanceId = instance.id,
+                                    sourceMessageKey = cmd.messageId,
+                                    senderId = cmd.senderId,
+                                    groupId = groupId,
+                                    rawContent = cmd.rawContent,
+                                    isMentioned = cmd.isMentioned,
+                                    receivedAt = cmd.createdAt.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                                    extraMeta = mapOf("receiptTarget" to receiptTarget)
+                                )
+                                val result = org.fossify.messages.remote.RemoteCommandProcessor.process(appContext, envelope)
+                                handleBotCommandOutcome(currentHandle, instance.name, cmd.messageId, groupId, cmd.senderId, receiptTarget, result)
                             }
-                            val envelope = org.fossify.messages.remote.RemoteCommandEnvelope(
-                                sourceType = RemoteSourceType.FEISHU,
-                                sourceInstanceId = instance.id,
-                                sourceMessageKey = cmd.messageId,
-                                senderId = cmd.senderId,
-                                groupId = cmd.chatId.takeIf { cmd.chatType == "group" }.orEmpty(),
-                                rawContent = cmd.rawContent,
-                                isMentioned = cmd.isMentioned,
-                                receivedAt = cmd.createdAt.takeIf { it > 0L } ?: System.currentTimeMillis(),
-                                extraMeta = mapOf("receiptTarget" to receiptTarget)
-                            )
-                            val result = org.fossify.messages.remote.RemoteCommandProcessor.process(appContext, envelope)
-                            handleBotCommandOutcome(currentHandle, instance.name, receiptTarget, result)
                         },
                         onStatus = { status ->
                             val currentHandle = handleRef ?: return@FeishuStreamClient
@@ -360,25 +367,32 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
                         onCommand = { cmd ->
                             val currentHandle = handleRef ?: return@WeComStreamClient
                             if (!isHandleActive(currentHandle)) return@WeComStreamClient
-                            val envelope = org.fossify.messages.remote.RemoteCommandEnvelope(
-                                sourceType = RemoteSourceType.WECOM,
-                                sourceInstanceId = instance.id,
-                                sourceMessageKey = cmd.msgId,
-                                senderId = cmd.senderId,
-                                groupId = cmd.chatId.takeIf { cmd.chatType == "group" }.orEmpty(),
-                                rawContent = cmd.rawContent,
-                                isMentioned = cmd.isMentioned,
-                                receivedAt = cmd.createdAt.takeIf { it > 0L } ?: System.currentTimeMillis(),
-                                extraMeta = mapOf(
-                                    "receiptTarget" to cmd.reqId
+                            // Execute off the WebSocket reader thread so WeCom PendingAck replies never block onMessage!
+                            dispatchBotCommandAsync {
+                                if (!isHandleActive(currentHandle)) return@dispatchBotCommandAsync
+                                val groupId = cmd.chatId.takeIf { cmd.chatType == "group" }.orEmpty()
+                                val envelope = org.fossify.messages.remote.RemoteCommandEnvelope(
+                                    sourceType = RemoteSourceType.WECOM,
+                                    sourceInstanceId = instance.id,
+                                    sourceMessageKey = cmd.msgId,
+                                    senderId = cmd.senderId,
+                                    groupId = groupId,
+                                    rawContent = cmd.rawContent,
+                                    isMentioned = cmd.isMentioned,
+                                    receivedAt = cmd.createdAt.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                                    extraMeta = mapOf(
+                                        "receiptTarget" to cmd.reqId
+                                    )
                                 )
-                            )
-                            val result = org.fossify.messages.remote.RemoteCommandProcessor.process(appContext, envelope)
-                            handleBotCommandOutcome(currentHandle, instance.name, cmd.reqId, result)
+                                val result = org.fossify.messages.remote.RemoteCommandProcessor.process(appContext, envelope)
+                                handleBotCommandOutcome(currentHandle, instance.name, cmd.msgId, groupId, cmd.senderId, cmd.reqId, result)
+                            }
                         },
                         onStatus = { status ->
                             val currentHandle = handleRef ?: return@WeComStreamClient
-                            if (!isHandleActive(currentHandle)) return@WeComStreamClient
+                            if (currentHandle.isStopped.get() || runningHandles[currentHandle.instanceId] !== currentHandle) {
+                                return@WeComStreamClient
+                            }
                             if (status.startsWith("收到消息 -> ")) {
                                 val captured = if (status.contains("群聊 Chat ID: ")) {
                                     status.substringAfter("群聊 Chat ID: ").substringBefore(" ").trim()
@@ -409,9 +423,11 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
             }
             RemoteSourceType.EMAIL -> {
                 var handleRef: RuntimeHandle.Email? = null
-                val poller = EmailRemoteCommandPoller(appContext, sourceInstanceId = instance.id,
-                        isCurrent = { handleRef?.let(::isHandleActive) == true },
-                    )
+                val poller = EmailRemoteCommandPoller(
+                    appContext,
+                    sourceInstanceId = instance.id,
+                    isCurrent = { handleRef?.let(::isHandleActive) == true },
+                )
                 val handle = RuntimeHandle.Email(instance.id, fingerprint, poller)
                 handleRef = handle
                 runningHandles[instance.id] = handle
@@ -433,6 +449,7 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
                         replyTopic = instance.optString("replyTopic"),
                         username = instance.optString("username"),
                         password = instance.optString("password"),
+                        qos = instance.optInt("qos", 1),
                     )
                     val handle = RuntimeHandle.Mqtt(instance.id, fingerprint, client)
                     runningHandles[instance.id] = handle
@@ -442,9 +459,20 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
         }
     }
 
+    private fun dispatchBotCommandAsync(task: () -> Unit) {
+        try {
+            botCommandExecutor.execute(task)
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            Log.w(TAG, "远程机器人指令执行队列已满，已忽略溢出请求")
+        }
+    }
+
     private fun handleBotCommandOutcome(
         handle: RuntimeHandle,
         instanceName: String,
+        messageId: String,
+        groupId: String,
+        senderId: String,
         replyTarget: String,
         result: org.fossify.messages.remote.RemoteProcessResult,
     ) {
@@ -453,7 +481,11 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
         val replyText: String?
         when (result) {
             is org.fossify.messages.remote.RemoteProcessResult.Success -> {
-                logLine = "[$instanceName] 收到指令并加入队列 -> ${result.target}"
+                logLine = if (result.commandId == "query") {
+                    "[$instanceName] 已执行状态查询指令"
+                } else {
+                    "[$instanceName] 收到指令并加入队列 -> ${result.target}"
+                }
                 replyText = null
             }
             is org.fossify.messages.remote.RemoteProcessResult.Duplicate -> {
@@ -478,7 +510,15 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
                 else -> Unit
             }
         }
-        if (!replyText.isNullOrBlank() && replyTarget.isNotBlank()) {
+        if (!replyText.isNullOrBlank() && replyTarget.isNotBlank() &&
+            whitelistReplies.claimRejection(
+                sourceId = handle.instanceId,
+                messageId = messageId,
+                groupId = groupId,
+                userId = senderId,
+                replyTarget = replyTarget,
+            )
+        ) {
             try {
                 whitelistReplyExecutor.execute {
                     if (!isHandleActive(handle)) return@execute
@@ -502,7 +542,6 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
             computeConfigFingerprint(current) != handle.configFingerprint) return
         if (!whitelistReplies.claim(handle.instanceId, request)) return
         try {
-            // Keep the WebSocket/SDK callback free to receive ACKs and heartbeat frames.
             whitelistReplyExecutor.execute {
                 val latest = repo.getSourceById(handle.instanceId) ?: return@execute
                 if (!isHandleActive(handle) || !latest.enabled || !latest.hasValidCredentials() ||
@@ -529,10 +568,10 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
     }
 
     private fun isHandleActive(handle: RuntimeHandle): Boolean {
+        if (handle is RuntimeHandle.WeCom && handle.client.isStopped) return false
         return !handle.isStopped.get() && runningHandles[handle.instanceId] === handle
     }
 
-    /** 停止指定来源实例 */
     @Synchronized
     fun stopSource(instanceId: String) {
         val handle = runningHandles.remove(instanceId)
@@ -549,7 +588,6 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
         }
     }
 
-    /** 原路回执派发 (严格依据 sourceInstanceId 路由，禁止 cross-instance 回退) */
     fun sendDirectReceipt(pending: RemoteControlPendingReceipt, status: String, body: String): Boolean {
         val sourceInstanceId = pending.sourceInstanceId
         if (sourceInstanceId.isBlank()) return false
@@ -622,13 +660,13 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
     companion object {
         private const val TAG = "RemoteSourceRuntime"
 
-        /** Persisted READY state is not evidence of a live connection after process restart. */
         fun activeSourceIds(): Set<String> =
-            INSTANCE?.runningHandles?.filterValues { !it.isStopped.get() }?.keys?.toSet().orEmpty()
+            INSTANCE?.runningHandles
+                ?.filterValues { !it.isStopped.get() && !(it is RuntimeHandle.WeCom && it.client.isStopped) }
+                ?.keys?.toSet().orEmpty()
 
         private val restoringAfterServiceRestart = AtomicBoolean(false)
 
-        /** A sticky foreground service may return in a new process before any Activity starts. */
         fun restoreAfterServiceRestart(context: Context) {
             if (!restoringAfterServiceRestart.compareAndSet(false, true)) return
             val appContext = context.applicationContext
@@ -640,8 +678,10 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
                 } finally {
                     restoringAfterServiceRestart.set(false)
                 }
-            }.apply { name = "remote-source-restore"
-                    start() }
+            }.apply {
+                name = "remote-source-restore"
+                start()
+            }
         }
 
         @Volatile

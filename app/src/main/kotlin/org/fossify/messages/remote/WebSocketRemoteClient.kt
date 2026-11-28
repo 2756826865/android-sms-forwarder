@@ -9,6 +9,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -32,11 +33,14 @@ class WebSocketRemoteClient(
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
+    @Volatile
     private var webSocket: WebSocket? = null
-    private val connectionGeneration = java.util.concurrent.atomic.AtomicLong()
+    private val connectionGeneration = AtomicLong()
     private val networkWakeup = ReconnectWakeup()
     private val running = AtomicBoolean(false)
     private val isAuthenticated = AtomicBoolean(false)
+    private val retryDelayMs = AtomicLong(INITIAL_RETRY_DELAY_MS)
+    private val sessionAuthenticatedOnce = AtomicBoolean(false)
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
@@ -46,9 +50,10 @@ class WebSocketRemoteClient(
         }
 
         Thread {
-            var retryDelayMs = 5_000L
+            retryDelayMs.set(INITIAL_RETRY_DELAY_MS)
             while (running.get()) {
                 isAuthenticated.set(false)
+                sessionAuthenticatedOnce.set(false)
                 val repo = RemoteSourceRepository.getInstance(context)
                 val instance = sourceInstanceId?.let { repo.getSourceById(it) }
                 if (instance == null || !instance.enabled) {
@@ -74,7 +79,6 @@ class WebSocketRemoteClient(
                         continue
                     }
                     onStatus("正在连接 WebSocket…")
-                    retryDelayMs = 5_000L
                     connectAndListen(url, token, instance.id)
                 } catch (e: Throwable) {
                     Log.e(TAG, "WS connect error", e)
@@ -82,11 +86,17 @@ class WebSocketRemoteClient(
                     onStatus(err)
                     isAuthenticated.set(false)
                     repo.updateConnectionState(instance.id, RemoteSourceConnectionState.ERROR, errorMessage = err)
-                    retryDelayMs = (retryDelayMs * 2).coerceAtMost(30_000L)
                 }
                 if (running.get()) {
+                    val sleepMs = if (sessionAuthenticatedOnce.get()) {
+                        INITIAL_RETRY_DELAY_MS.also { retryDelayMs.set(INITIAL_RETRY_DELAY_MS * 2) }
+                    } else {
+                        val current = retryDelayMs.get()
+                        retryDelayMs.set((current * 2).coerceAtMost(MAX_RETRY_DELAY_MS))
+                        current
+                    }
                     try {
-                        networkWakeup.await(retryDelayMs)
+                        networkWakeup.await(sleepMs)
                     } catch (_: InterruptedException) {
                         break
                     }
@@ -137,14 +147,16 @@ class WebSocketRemoteClient(
         val repo = RemoteSourceRepository.getInstance(context)
         webSocket = http.newWebSocket(requestBuilder.build(), object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                        if (!running.get() || connectionGeneration.get() != connectionToken) {
-                            return
-                        }
-                        // 无 Token 时由用户明确选择无鉴权模式；配置 Token 时必须等待应用层 auth_ok，
+                if (!running.get() || connectionGeneration.get() != connectionToken) {
+                    return
+                }
+                // 无 Token 时由用户明确选择无鉴权模式；配置 Token 时必须等待应用层 auth_ok，
                 // 不能仅凭 HTTP Upgrade 成功就开放远程发信门禁。
                 val noAuthMode = token.isBlank()
                 isAuthenticated.set(noAuthMode)
                 if (noAuthMode) {
+                    retryDelayMs.set(INITIAL_RETRY_DELAY_MS)
+                    sessionAuthenticatedOnce.set(true)
                     onStatus("WebSocket 已连接 · 无鉴权模式")
                     repo.updateConnectionState(activeInstanceId, RemoteSourceConnectionState.READY)
                 } else {
@@ -156,27 +168,27 @@ class WebSocketRemoteClient(
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (!running.get() || connectionGeneration.get() != connectionToken) {
-                            return
-                        }
-                        if (running.get()) {
-                    handleIncomingJson(text, activeInstanceId)
+                    return
+                }
+                if (running.get()) {
+                    handleIncomingJson(webSocket, text, activeInstanceId)
                 }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                        if (!running.get() || connectionGeneration.get() != connectionToken) {
-                            return
-                        }
-                        isAuthenticated.set(false)
+                if (!running.get() || connectionGeneration.get() != connectionToken) {
+                    return
+                }
+                isAuthenticated.set(false)
                 webSocket.close(code, reason)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                        if (!running.get() || connectionGeneration.get() != connectionToken) {
-                            latch.countDown()
-                            return
-                        }
-                        isAuthenticated.set(false)
+                if (!running.get() || connectionGeneration.get() != connectionToken) {
+                    latch.countDown()
+                    return
+                }
+                isAuthenticated.set(false)
                 if (running.get()) {
                     onStatus("连接已关闭：$reason")
                     if (activeInstanceId.isNotBlank()) {
@@ -187,11 +199,11 @@ class WebSocketRemoteClient(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                        if (!running.get() || connectionGeneration.get() != connectionToken) {
-                            latch.countDown()
-                            return
-                        }
-                        isAuthenticated.set(false)
+                if (!running.get() || connectionGeneration.get() != connectionToken) {
+                    latch.countDown()
+                    return
+                }
+                isAuthenticated.set(false)
                 if (running.get()) {
                     val err = "连接异常：${t.message ?: t.javaClass.simpleName}"
                     onStatus(err)
@@ -205,16 +217,18 @@ class WebSocketRemoteClient(
         latch.await()
     }
 
-    private fun handleIncomingJson(text: String, activeInstanceId: String) {
+    private fun handleIncomingJson(ws: WebSocket, text: String, activeInstanceId: String) {
         val json = runCatching { JSONObject(text) }.getOrNull() ?: return
         val action = json.optString("action")
         val repo = RemoteSourceRepository.getInstance(context)
         if (action == "ping") {
-            webSocket?.send(JSONObject().put("action", "pong").toString())
+            ws.send(JSONObject().put("action", "pong").toString())
             return
         }
         if (action == "auth_ok" || action == "auth_success") {
             isAuthenticated.set(true)
+            retryDelayMs.set(INITIAL_RETRY_DELAY_MS)
+            sessionAuthenticatedOnce.set(true)
             onStatus("WebSocket 认证成功 · 就绪")
             if (activeInstanceId.isNotBlank()) {
                 repo.updateConnectionState(activeInstanceId, RemoteSourceConnectionState.READY)
@@ -228,6 +242,7 @@ class WebSocketRemoteClient(
             if (activeInstanceId.isNotBlank()) {
                 repo.updateConnectionState(activeInstanceId, RemoteSourceConnectionState.ERROR, errorMessage = err)
             }
+            ws.close(1008, "Auth failed")
             return
         }
         if (action != "send_sms" && action != "sendSms" && action != "remote_sms") return
@@ -238,7 +253,7 @@ class WebSocketRemoteClient(
         if (!isAuthenticated.get()) {
             onStatus("未认证状态下收到指令，已拒绝")
             if (commandId.isNotBlank()) {
-                webSocket?.send(
+                ws.send(
                     JSONObject().put("action", "send_result")
                         .put("commandId", commandId)
                         .put("status", "rejected")
@@ -252,7 +267,7 @@ class WebSocketRemoteClient(
         // 强制唯一 commandId 校验
         if (commandId.isBlank()) {
             onStatus("拒绝无效指令：缺少必需的唯一 commandId")
-            webSocket?.send(
+            ws.send(
                 JSONObject().put("action", "send_result")
                     .put("status", "rejected")
                     .put("reason", "COMMAND_ID_REQUIRED")
@@ -263,9 +278,9 @@ class WebSocketRemoteClient(
 
         // 防重放与时间戳严格校验 (强制要求 timestamp 且偏差在 10 分钟以内)
         val timestamp = json.optLong("timestamp", 0L)
-        if (timestamp <= 0L || Math.abs(System.currentTimeMillis() - timestamp) > 10 * 60 * 1000L) {
+        if (timestamp <= 0L || kotlin.math.abs(System.currentTimeMillis() - timestamp) > 10 * 60 * 1000L) {
             onStatus("拒绝无效指令：时间戳缺失或超出10分钟窗口 (commandId: $commandId)")
-            webSocket?.send(
+            ws.send(
                 JSONObject().put("action", "send_result")
                     .put("commandId", commandId)
                     .put("status", "rejected")
@@ -278,7 +293,19 @@ class WebSocketRemoteClient(
         val target = json.optString("target").ifBlank { json.optString("phone") }
             .filterNot(Char::isWhitespace)
         val content = json.optString("content").ifBlank { json.optString("msg") }.trim()
-        val simSlotStr = json.optString("simSlot").ifBlank { json.optString("sim") }.trim()
+        val rawSimSlot = if (json.has("simSlot")) json.optString("simSlot") else json.optString("sim")
+        val normalizedSimSlot = normalizeSimSlotToken(rawSimSlot)
+        if (normalizedSimSlot == null) {
+            onStatus("拒绝无效的 simSlot 参数 (commandId: $commandId)")
+            ws.send(
+                JSONObject().put("action", "send_result")
+                    .put("commandId", commandId)
+                    .put("status", "rejected")
+                    .put("reason", "INVALID_SIM_SLOT")
+                    .toString()
+            )
+            return
+        }
         val senderId = json.optString("senderId")
             .ifBlank { json.optString("user") }
             .ifBlank { json.optString("from") }
@@ -287,7 +314,7 @@ class WebSocketRemoteClient(
 
         if (target.isBlank() || content.isBlank()) {
             onStatus("忽略无效的 WebSocket 指令载荷")
-            webSocket?.send(
+            ws.send(
                 JSONObject().put("action", "send_result")
                     .put("commandId", commandId)
                     .put("status", "rejected")
@@ -299,7 +326,7 @@ class WebSocketRemoteClient(
 
         val instance = if (activeInstanceId.isNotBlank()) repo.getSourceById(activeInstanceId) else null
         val prefix = instance?.customCommandPrefix?.ifBlank { "/发信" } ?: "/发信"
-        val simPrefix = if (simSlotStr.isNotBlank()) "$simSlotStr " else ""
+        val simPrefix = if (normalizedSimSlot.isNotEmpty()) "$normalizedSimSlot " else ""
         val rawCommandText = "$prefix $simPrefix$target $content".trim()
 
         val envelope = RemoteCommandEnvelope(
@@ -315,17 +342,20 @@ class WebSocketRemoteClient(
         when (val result = RemoteCommandProcessor.process(context, envelope)) {
             is RemoteProcessResult.Success -> {
                 config.appendWebSocketRemoteLog("收到指令并加入队列 -> $target")
-                webSocket?.send(JSONObject().put("action", "send_result").put("commandId", commandId).put("status", "queued").toString())
+                ws.send(JSONObject().put("action", "send_result").put("commandId", commandId).put("status", "queued").toString())
             }
             is RemoteProcessResult.Duplicate -> {
                 config.appendWebSocketRemoteLog("抑制重复指令 -> $target")
-                webSocket?.send(JSONObject().put("action", "send_result").put("commandId", commandId).put("status", "duplicate").toString())
+                ws.send(JSONObject().put("action", "send_result").put("commandId", commandId).put("status", "duplicate").toString())
             }
             is RemoteProcessResult.Rejected -> {
                 config.appendWebSocketRemoteLog("指令被拒绝：${result.detail.ifBlank { result.reason }}")
-                webSocket?.send(JSONObject().put("action", "send_result").put("commandId", commandId).put("status", "rejected").put("reason", result.reason).toString())
+                ws.send(JSONObject().put("action", "send_result").put("commandId", commandId).put("status", "rejected").put("reason", result.reason).toString())
             }
-            is RemoteProcessResult.Ignored -> {}
+            is RemoteProcessResult.Ignored -> {
+                config.appendWebSocketRemoteLog("指令被忽略：${result.reason}")
+                ws.send(JSONObject().put("action", "send_result").put("commandId", commandId).put("status", "ignored").put("reason", result.reason).toString())
+            }
         }
     }
 
@@ -343,7 +373,22 @@ class WebSocketRemoteClient(
 
     companion object {
         private const val TAG = "WebSocketRemoteClient"
+        private const val INITIAL_RETRY_DELAY_MS = 5_000L
+        private const val MAX_RETRY_DELAY_MS = 30_000L
         private val activeClients = ConcurrentHashMap<String, WebSocketRemoteClient>()
+
+        internal fun normalizeSimSlotToken(raw: String): String? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return ""
+            if (trimmed.any(Char::isWhitespace)) return null
+            return when {
+                trimmed == "1" || trimmed.equals("sim1", ignoreCase = true) -> "SIM1"
+                trimmed == "2" || trimmed.equals("sim2", ignoreCase = true) -> "SIM2"
+                trimmed == "0" || trimmed.equals("default", ignoreCase = true) ||
+                    trimmed == "默认" || trimmed == "系统默认" -> ""
+                else -> null
+            }
+        }
 
         fun sendReceiptOverSocket(commandId: String, status: String, detail: String = "", sourceInstanceId: String = ""): Boolean {
             if (sourceInstanceId.isBlank()) return false

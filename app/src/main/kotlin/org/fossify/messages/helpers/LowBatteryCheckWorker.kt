@@ -45,20 +45,31 @@ class LowBatteryCheckWorker(
 
         val selectedInstanceIds = config.lowBatteryChannelInstanceIds
         val allEnabledInstances = ChannelRepository.getInstance(appContext).getEnabledInstances()
+            .filterNot { it.id.startsWith("catalog:") }
         val selectedChannels = config.lowBatteryChannels
-        val selectedInstances = if (config.hasLowBatteryInstanceSelection) {
-            allEnabledInstances.filter { it.id in selectedInstanceIds }
-        } else {
-            allEnabledInstances.filter { it.channelType in selectedChannels }
+        val selectedInstances = when {
+            config.hasLowBatteryInstanceSelection -> {
+                allEnabledInstances.filter { it.id in selectedInstanceIds }
+            }
+            selectedChannels.isNotEmpty() -> {
+                allEnabledInstances.filter { it.channelType in selectedChannels }
+            }
+            else -> {
+                allEnabledInstances.filter { it.channelType != ForwardingChannels.SMS_DIRECT }
+            }
         }
         val instanceManagedTypes = allEnabledInstances.mapTo(mutableSetOf()) { it.channelType }
         val multiConfig = MultiForwardConfig(appContext)
-        val enabledMultiChannels = multiConfig.enabledChannelIds()
-            .intersect(selectedChannels)
+        val baseLegacyChannels = if (selectedChannels.isNotEmpty()) {
+            multiConfig.enabledChannelIds().intersect(selectedChannels)
+        } else {
+            multiConfig.enabledChannelIds().filterNotTo(mutableSetOf()) { it == ForwardingChannels.SMS_DIRECT }
+        }
+        val enabledMultiChannels = baseLegacyChannels
             .filterNotTo(mutableSetOf()) { it in instanceManagedTypes }
-        val pushPlusEnabled = ForwardingChannels.PUSHPLUS in selectedChannels &&
-            ForwardingChannels.PUSHPLUS !in instanceManagedTypes &&
-            PushPlusConfig(appContext).enabled
+        val pushPlusEnabled = ForwardingChannels.PUSHPLUS !in instanceManagedTypes &&
+            PushPlusConfig(appContext).enabled &&
+            (selectedChannels.isEmpty() || ForwardingChannels.PUSHPLUS in selectedChannels)
 
         if (config.hasLowBatteryInstanceSelection && selectedInstances.isEmpty()) {
             return Result.success()
