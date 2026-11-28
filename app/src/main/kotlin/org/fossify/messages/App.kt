@@ -91,6 +91,7 @@ class App : FossifyApp() {
         org.fossify.messages.security.root.RootMaintenanceWorker.sync(this)
         LowBatteryCheckWorker.sync(this)
         HeartbeatWorker.sync(this)
+        org.fossify.messages.messaging.KeepNumberScheduler.sync(this)
         org.fossify.messages.helpers.ShadowCleanupWorker.schedule(this)
         SmsKeepAliveService.ensureStarted(this)
         // 应用启动即触发旧版通道的幂等自动迁移与长连接预热，放后台 IO 协程执行，绝不阻塞主线程冷启动。

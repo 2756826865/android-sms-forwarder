@@ -251,6 +251,27 @@ class ConversationsViewModel(application: Application) : AndroidViewModel(applic
         viewModelScope.launch { localSnapshots.request() }
     }
 
+    fun refreshPermissionFlags() {
+        viewModelScope.launch {
+            val context = getApplication<Application>()
+            val (isDefault, isNotificationDenied) = withContext(Dispatchers.IO) {
+                org.fossify.messages.helpers.DeviceCompatHelper.isDefaultSmsApp(context) to
+                    org.fossify.messages.helpers.DeviceCompatHelper.isNotificationSmsDenied(context)
+            }
+            if (!isNotificationDenied && context.config.dismissMiuiNotificationSmsBanner) {
+                context.config.dismissMiuiNotificationSmsBanner = false
+            }
+            if (_uiState.value.isDefaultSmsApp != isDefault ||
+                _uiState.value.isNotificationSmsDenied != isNotificationDenied
+            ) {
+                _uiState.value = _uiState.value.copy(
+                    isDefaultSmsApp = isDefault,
+                    isNotificationSmsDenied = isNotificationDenied
+                )
+            }
+        }
+    }
+
     fun refresh(isInitial: Boolean = false) {
         val diagnostics = org.fossify.messages.helpers.SmsSyncDiagnostics.recent()
         // 首次加载不能被连续刷新事件反复取消，否则空页面会一直显示转圈。

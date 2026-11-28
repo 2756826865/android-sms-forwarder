@@ -24,12 +24,17 @@ object ConfigBackupHelper {
         val root = JSONObject(json)
         val version = root.optInt("backupSchemaVersion", 1)
         require(version in 1..3) { "Unsupported backup version" }
-        require(listOf("forwardingRules", "forwardingChannels", "channelInstances", "remoteSources", "autoReply", "pushPlus", "remoteCommand").any(root::has))
+        require(
+            listOf(
+                "forwardingRules", "forwardingChannels", "channelInstances", "remoteSources",
+                "autoReply", "pushPlus", "remoteCommand", "keepNumberRules"
+            ).any(root::has)
+        )
         fun count(section: String, nested: String? = null): String {
             val array = if (nested == null) root.optJSONArray(section) else root.optJSONObject(section)?.optJSONArray(nested)
             return array?.length()?.toString() ?: "未包含，保留当前配置"
         }
-        return "备份格式：$version\n通道实例：${count("channelInstances")}\n转发规则：${count("forwardingRules", "rules")}\n远程来源：${count("remoteSources")}\n自动回复规则：${count("autoReply", "rules")}\n" +
+        return "备份格式：$version\n通道实例：${count("channelInstances")}\n转发规则：${count("forwardingRules", "rules")}\n远程来源：${count("remoteSources")}\n自动回复规则：${count("autoReply", "rules")}\n保号定时任务：${count("keepNumberRules")}\n" +
             "同 ID 实例/来源会更新，规则列表会替换；未包含的部分保留。\n包含SIM、备用通道及常用设置（v3）；不包含短信正文、历史流水、系统授权。\n备份包含凭据；导入还需校验内容，预览不保证导入成功。"
     }
 
@@ -152,8 +157,12 @@ object ConfigBackupHelper {
             .put("websocketRemoteSendSimMode", multiConfig.websocketRemoteSendSimMode)
             .put("templateMode", multiConfig.templateMode)
             .put("customTemplate", multiConfig.customTemplate)
+            .put("localHttpApiToken", multiConfig.localHttpApiToken())
         root.put("forwardingChannels", channelsObj)
         root.put("remoteSources", RemoteSourceRepository.getInstance(context).exportBackup())
+        root.put("keepNumberRules", JSONArray().apply {
+            org.fossify.messages.messaging.KeepNumberScheduler.getRules(context).forEach { put(it.toJson()) }
+        })
         root.put("channelInstances", JSONArray().apply {
             multiConfig.channelInstances().forEach { put(it.toJson()) }
         })
@@ -212,6 +221,8 @@ object ConfigBackupHelper {
         org.fossify.messages.forwarding.repository.RuleRepository.getInstance(context).refresh()
         org.fossify.messages.helpers.HeartbeatWorker.sync(context, forceUpdate = true)
         org.fossify.messages.helpers.LowBatteryCheckWorker.sync(context)
+        org.fossify.messages.messaging.KeepNumberScheduler.sync(context)
+        org.fossify.messages.remote.LocalHttpApiServer.syncWithConfig(context)
         org.fossify.messages.security.root.RootMaintenanceWorker.sync(context)
         org.fossify.messages.services.SmsKeepAliveService.ensureStarted(context)
         org.fossify.messages.services.NotificationForwardListenerService.rebindService(context)
@@ -220,12 +231,17 @@ object ConfigBackupHelper {
     private fun applyImport(context: Context, jsonStr: String): Boolean = runCatching {
         val root = JSONObject(jsonStr)
         require(root.optInt("backupSchemaVersion", 1) in 1..3)
-        require(listOf("forwardingChannels", "forwardingRules", "channelInstances", "remoteSources", "pushPlus", "autoReply", "remoteCommand").any(root::has))
+        require(
+            listOf(
+                "forwardingChannels", "forwardingRules", "channelInstances", "remoteSources",
+                "pushPlus", "autoReply", "remoteCommand", "keepNumberRules"
+            ).any(root::has)
+        )
         // Validate known sections before any import writes. Missing sections remain unchanged.
         listOf("forwardingChannels", "forwardingRules", "pushPlus", "autoReply", "remoteCommand").forEach { section ->
             if (root.has(section)) root.getJSONObject(section)
         }
-        listOf("channelInstances", "remoteSources").forEach { section ->
+        listOf("channelInstances", "remoteSources", "keepNumberRules").forEach { section ->
             if (root.has(section)) root.getJSONArray(section)
         }
         listOf("forwardingRules", "autoReply").forEach { section ->
@@ -279,7 +295,13 @@ object ConfigBackupHelper {
                 ForwardingChannelInstance.fromJson(item)
             }.also { require(it.map { instance -> instance.id }.distinct().size == it.size) }
         }
+        val importedKeepNumberRules = root.optJSONArray("keepNumberRules")?.let { array ->
+            List(array.length()) { index ->
+                org.fossify.messages.messaging.KeepNumberRule.fromJson(array.getJSONObject(index))
+            }
+        }
         ConfigRestoreGuard.begin(context)
+        importedKeepNumberRules?.let { check(org.fossify.messages.messaging.KeepNumberScheduler.restoreRulesFromBackup(context, it)) }
         featureSettings?.forEach { (name, values) -> BackupPreferences.write(context.getSharedPreferences(name, Context.MODE_PRIVATE), values, replace = name == "forwarding_fallback") }
         uiSettings?.let { BackupUiSettings.restore(context, it) }
         if (importedSources != null) check(remoteSources.restoreBackup(importedSources))
@@ -450,6 +472,7 @@ object ConfigBackupHelper {
 
             if (obj.has("customTemplate")) multiConfig.customTemplate = obj.optString("customTemplate")
             if (obj.has("templateMode")) multiConfig.templateMode = obj.getInt("templateMode")
+            if (obj.has("localHttpApiToken")) check(multiConfig.saveLocalHttpApiToken(obj.optString("localHttpApiToken")))
         }
 
         if (root.has("pushPlus")) {

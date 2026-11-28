@@ -39,6 +39,20 @@ class SmsKeepAliveService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var lastText: String? = null
     private var latestStartId = 0
+    private var hardwareReceiverRegistered = false
+
+    private val hardwareStateReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_POWER_DISCONNECTED ->
+                    org.fossify.messages.helpers.HardwareAlertManager.onPowerDisconnected(context)
+                Intent.ACTION_POWER_CONNECTED ->
+                    org.fossify.messages.helpers.HardwareAlertManager.onPowerConnected(context)
+                "android.intent.action.SIM_STATE_CHANGED" ->
+                    org.fossify.messages.helpers.HardwareAlertManager.onSimStateChanged(context)
+            }
+        }
+    }
 
     // Framework/OEM boundary: record failures without terminating SMS processing.
     @Suppress("TooGenericExceptionCaught")
@@ -51,6 +65,22 @@ class SmsKeepAliveService : Service() {
             running = true
             record(this, "foreground", "")
             retireLegacyServices(this)
+            runCatching {
+                val filter = android.content.IntentFilter().apply {
+                    addAction(Intent.ACTION_POWER_DISCONNECTED)
+                    addAction(Intent.ACTION_POWER_CONNECTED)
+                    addAction("android.intent.action.SIM_STATE_CHANGED")
+                }
+                ContextCompat.registerReceiver(
+                    this,
+                    hardwareStateReceiver,
+                    filter,
+                    ContextCompat.RECEIVER_NOT_EXPORTED
+                )
+                hardwareReceiverRegistered = true
+                org.fossify.messages.helpers.HardwareAlertManager.refreshKnownPresentSlots(applicationContext)
+            }
+            runCatching { org.fossify.messages.remote.LocalHttpApiServer.syncWithConfig(applicationContext) }
             scope.launch {
                 RemoteSourceRepository.getInstance(applicationContext)
                     .sourcesFlow
@@ -101,6 +131,11 @@ class SmsKeepAliveService : Service() {
             .build()
 
     override fun onDestroy() {
+        if (hardwareReceiverRegistered) {
+            runCatching { unregisterReceiver(hardwareStateReceiver) }
+            hardwareReceiverRegistered = false
+        }
+        runCatching { org.fossify.messages.remote.LocalHttpApiServer.stop() }
         scope.cancel()
         stopForeground(STOP_FOREGROUND_REMOVE)
         running = false
@@ -149,8 +184,12 @@ class SmsKeepAliveService : Service() {
             // notify may have been suppressed by the system even when its text is unchanged.
             lastText = null
             reconcile(state, startId)
-            if (state.required)
+            if (state.required) {
                 RemoteSourceRuntimeManager.restoreAfterServiceRestart(applicationContext)
+                scope.launch(Dispatchers.IO) {
+                    runCatching { org.fossify.messages.remote.LocalHttpApiServer.syncWithConfig(applicationContext) }
+                }
+            }
             if (state.required) START_STICKY else START_NOT_STICKY
         } catch (error: Exception) {
             record(this, "failed", error.javaClass.simpleName)
@@ -234,6 +273,10 @@ class SmsKeepAliveService : Service() {
                                 .joinToString("、") { "${it.key} ${it.value}" }
                     }
             val guard = smsGuardEnabled(context)
+            val multiCfg = org.fossify.messages.forwarding.MultiForwardConfig(context)
+            val appCfg = org.fossify.messages.helpers.Config(context)
+            val localHttpActive = multiCfg.localHttpApiEnabled && multiCfg.localHttpApiToken().trim().length >= 8
+            val hwAlertsActive = appCfg.enablePowerDisconnectReminder || appCfg.enableSimHealthAlert
             val summary =
                 listOfNotNull(
                         context.getString(
@@ -242,12 +285,14 @@ class SmsKeepAliveService : Service() {
                         if (enabled.isNotEmpty())
                             context.getString(R.string.background_remote_count, ready, enabled.size)
                         else null,
+                        if (localHttpActive) "HTTP API:${multiCfg.localHttpApiPort}" else null,
                     )
                     .joinToString(" · ")
             return BackgroundServiceSnapshot(
-                guard,
-                runnable.size,
-                summary + if (detail.isNotEmpty()) "\n$detail" else "",
+                smsGuard = guard,
+                runnableSources = runnable.size,
+                text = summary + if (detail.isNotEmpty()) "\n$detail" else "",
+                localAuxServicesActive = localHttpActive || hwAlertsActive,
             )
         }
 

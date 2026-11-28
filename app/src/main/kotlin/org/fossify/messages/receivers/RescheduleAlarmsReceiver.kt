@@ -33,6 +33,7 @@ class RescheduleAlarmsReceiver : BroadcastReceiver() {
                     else Log.w("RecoveryRegistration", "$name failed: ${failure.javaClass.simpleName}")
                 }
                 steps.run("scheduled_messages") { context.rescheduleAllScheduledMessages() }
+                steps.run("keep_number_scheduler") { org.fossify.messages.messaging.KeepNumberScheduler.sync(context) }
                 steps.run("heartbeat") { HeartbeatWorker.sync(context) }
                 steps.run("low_battery") { LowBatteryCheckWorker.sync(context) }
                 steps.run("periodic_sms_recovery") { SmsRecoveryWorker.schedule(context) }

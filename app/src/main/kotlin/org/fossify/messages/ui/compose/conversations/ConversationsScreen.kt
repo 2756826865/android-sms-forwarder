@@ -95,11 +95,25 @@ fun ConversationsScreen(
     val context = LocalContext.current
     val uiState by conversationsViewModel.uiState.collectAsState()
     var searchQuery by remember { mutableStateOf("") }
+    var categoryFilter by remember { mutableStateOf("ALL") } // ALL, UNREAD, OTP, SERVICE
     var deleteTarget by remember { mutableStateOf<Conversation?>(null) }
     var confirmSync by remember { mutableStateOf(false) }
     var showMoreOptions by remember { mutableStateOf(false) }
     val syncProgress by org.fossify.messages.helpers.SmsSyncProgress.state.collectAsState()
-    var isNotificationBannerDismissed by remember { mutableStateOf(false) }
+    var isNotificationBannerDismissed by remember {
+        mutableStateOf(context.config.dismissMiuiNotificationSmsBanner)
+    }
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                isNotificationBannerDismissed = context.config.dismissMiuiNotificationSmsBanner
+                conversationsViewModel.refreshPermissionFlags()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     LaunchedEffect(searchQuery) { conversationsViewModel.search(searchQuery) }
     if (confirmSync) androidx.compose.material3.AlertDialog(
         onDismissRequest = { confirmSync = false }, title = { Text("全量同步历史短信") },
@@ -130,9 +144,9 @@ fun ConversationsScreen(
     val primaryTextColor = if (isDark) Color.White else TextPrimary
     val secondaryTextColor = if (isDark) Color(0xFF9CA3AF) else TextSecondary
 
-    val filteredConversations = remember(uiState.conversations, uiState.searchThreadIds, searchQuery) {
+    val filteredConversations = remember(uiState.conversations, uiState.searchThreadIds, searchQuery, categoryFilter) {
         val query = searchQuery.trim()
-        if (query.isBlank()) {
+        val bySearch = if (query.isBlank()) {
             uiState.conversations
         } else {
             uiState.conversations.filter {
@@ -141,6 +155,20 @@ fun ConversationsScreen(
                 it.snippet.contains(query, ignoreCase = true) ||
                 it.phoneNumber.contains(query, ignoreCase = true)
             }
+        }
+        when (categoryFilter) {
+            "UNREAD" -> bySearch.filter { !it.read }
+            "OTP" -> bySearch.filter { conv ->
+                conv.snippet.contains("验证码") ||
+                    conv.snippet.contains("校验码") ||
+                    conv.snippet.contains("动态码") ||
+                    !org.fossify.messages.autofill.VerificationCodeExtractor.extractCode(conv.snippet).isNullOrBlank()
+            }
+            "SERVICE" -> bySearch.filter { conv ->
+                YellowPageHelper.isCommercialOrSpecialAddress(conv.phoneNumber) ||
+                    YellowPageHelper.extractSignature(conv.snippet) != null
+            }
+            else -> bySearch
         }
     }
 
@@ -344,6 +372,37 @@ fun ConversationsScreen(
                 }
             }
 
+            // 快捷分类筛选胶囊（全部 / 未读 / 验证码 / 服务号）
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(
+                    "ALL" to "全部",
+                    "UNREAD" to "未读",
+                    "OTP" to "🔑 验证码",
+                    "SERVICE" to "🏢 通知服务号"
+                ).forEach { (key, label) ->
+                    val selected = categoryFilter == key
+                    Surface(
+                        onClick = { categoryFilter = key },
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (selected) BrandGreen else androidx.compose.material3.MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, if (selected) BrandGreen else if (isDark) DarkOutline else OutlineSoft),
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 12.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (selected) Color.White else secondaryTextColor,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+            }
+
             if (searchQuery.isNotBlank() || syncProgress.running) {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
                     if (searchQuery.isNotBlank()) {
@@ -439,9 +498,12 @@ fun ConversationsScreen(
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Bold,
                             color = GatewayOrange,
-                            modifier = Modifier.clickable {
-                                isNotificationBannerDismissed = true
-                            }
+                            modifier = Modifier
+                                .clickable {
+                                    context.config.dismissMiuiNotificationSmsBanner = true
+                                    isNotificationBannerDismissed = true
+                                }
+                                .padding(horizontal = 4.dp, vertical = 2.dp)
                         )
                     }
                 }

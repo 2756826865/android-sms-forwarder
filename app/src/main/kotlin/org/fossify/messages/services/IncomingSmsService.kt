@@ -469,7 +469,43 @@ open class IncomingSmsService : Service() {
         val hasAnyForwardTarget = multiConfig.anyEnabled() ||
             receiverStatus.enabled ||
             enabledForwardChannels.isNotEmpty()
-        if (!filteredOut && !remoteCommandConsumed && !alreadyForwardedByNotification) {
+        val forwardingTemporarilyPaused = !filteredOut && !remoteCommandConsumed &&
+            org.fossify.messages.forwarding.ForwardingPauseController.isPaused(applicationContext)
+        if (forwardingTemporarilyPaused) {
+            recordNotificationAlreadyForwarded(
+                context = applicationContext,
+                workId = uniqueId,
+                sender = address,
+                body = body,
+                receivedAt = receivedAt,
+                subscriptionId = subscriptionId,
+                customDetail = "处于临时暂停自动转发时段，已仅保存在本机收件箱",
+            )
+        }
+        val foldedIntoBurstDigest = !filteredOut && !remoteCommandConsumed &&
+            !alreadyForwardedByNotification && !forwardingTemporarilyPaused && hasAnyForwardTarget &&
+            org.fossify.messages.forwarding.BurstFloodProtector.interceptIfFlooding(
+                context = applicationContext,
+                enabled = multiConfig.burstProtectionEnabled,
+                thresholdIn30s = multiConfig.burstThresholdCount,
+                sender = address,
+                body = body,
+                receivedAt = receivedAt,
+            )
+        if (foldedIntoBurstDigest) {
+            recordNotificationAlreadyForwarded(
+                context = applicationContext,
+                workId = uniqueId,
+                sender = address,
+                body = body,
+                receivedAt = receivedAt,
+                subscriptionId = subscriptionId,
+                customDetail = "命中防短信轰炸保护，已自动合并入 15 秒摘要卡片推送",
+            )
+        }
+        if (!filteredOut && !remoteCommandConsumed && !alreadyForwardedByNotification &&
+            !forwardingTemporarilyPaused && !foldedIntoBurstDigest
+        ) {
             val history = ForwardingHistoryStore(applicationContext)
             if (ruleDecision != null) {
                 // 1. 记录规则跳过渠道
@@ -793,6 +829,18 @@ open class IncomingSmsService : Service() {
                             receivedAt = ingress.receivedAt,
                             subscriptionId = subscriptionId,
                         )
+                    } else if (!filteredOut && routingAllowed &&
+                        org.fossify.messages.forwarding.ForwardingPauseController.isPaused(appContext, ingress.receivedAt)
+                    ) {
+                        recordNotificationAlreadyForwarded(
+                            context = appContext,
+                            workId = ingress.workId,
+                            sender = address,
+                            body = body,
+                            receivedAt = ingress.receivedAt,
+                            subscriptionId = subscriptionId,
+                            customDetail = "自动转发处于临时暂停窗口，已跳过外发（本地短信照常处理）",
+                        )
                     } else if (!filteredOut && routingAllowed) {
                         enqueueForwardingFallback(
                             context = appContext,
@@ -882,6 +930,16 @@ open class IncomingSmsService : Service() {
                         body = body,
                         receivedAt = ingress.receivedAt,
                         subscriptionId = subscriptionId,
+                    )
+                } else if (org.fossify.messages.forwarding.ForwardingPauseController.isPaused(appContext, ingress.receivedAt)) {
+                    recordNotificationAlreadyForwarded(
+                        context = appContext,
+                        workId = ingress.workId,
+                        sender = address,
+                        body = body,
+                        receivedAt = ingress.receivedAt,
+                        subscriptionId = subscriptionId,
+                        customDetail = "自动转发处于临时暂停窗口，已跳过外发（本地已完整入库）",
                     )
                 } else if (!org.fossify.messages.messaging.RecoveryExecutionPolicy.mayContinue(
                         recovery, System.currentTimeMillis() - startedAt, MINIMAL_BUDGET_MS)) {
@@ -1621,6 +1679,7 @@ open class IncomingSmsService : Service() {
             body: String,
             receivedAt: Long,
             subscriptionId: Int,
+            customDetail: String = "已由系统短信通知零延迟通道转发，跳过重复投递",
         ) {
             runCatching {
                 ForwardingHistoryStore(context).registerSkipped(
@@ -1630,7 +1689,7 @@ open class IncomingSmsService : Service() {
                     body = body,
                     receivedAt = receivedAt,
                     subscriptionId = subscriptionId,
-                    detail = "已由系统短信通知零延迟通道转发，跳过重复投递",
+                    detail = customDetail,
                 )
                 if (workId.startsWith("sms-") && workId.length > 4) {
                     org.fossify.messages.messaging.SmsForwardingProof(context).record(workId)
@@ -1663,6 +1722,24 @@ open class IncomingSmsService : Service() {
                     .isNotEmpty()
             }.getOrDefault(false)
             if (!multiConfig.anyEnabled() && !pushPlusEnabled && !hasEnabledInstances) {
+                return false
+            }
+            if (org.fossify.messages.forwarding.ForwardingPauseController.isPaused(appContext, dedupeNowMs)) {
+                if (providerMessageId > 0L && providerMessageId < SYNTHETIC_MESSAGE_BASE) {
+                    val pausedId = "sms-$providerMessageId"
+                    runCatching {
+                        ForwardingHistoryStore(appContext).registerSkipped(
+                            workId = pausedId,
+                            channel = "system",
+                            sender = sender,
+                            body = cleanBody,
+                            receivedAt = receivedAt,
+                            subscriptionId = subscriptionId,
+                            detail = "自动转发处于临时暂停窗口，已跳过外发（本地已完整入库）",
+                        )
+                        org.fossify.messages.messaging.SmsForwardingProof(appContext).record(pausedId)
+                    }
+                }
                 return false
             }
             if (!claimNotificationSmsForward(cleanBody, dedupeNowMs)) {

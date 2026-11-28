@@ -242,6 +242,10 @@ fun DashboardContent(
     val context = LocalContext.current
     val channelRepo = remember { org.fossify.messages.forwarding.repository.ChannelRepository.getInstance(context) }
     val channelInstances by channelRepo.instancesFlow.collectAsState()
+    val pausedUntilMs by org.fossify.messages.forwarding.ForwardingPauseController.pausedUntilFlow.collectAsState()
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        org.fossify.messages.forwarding.ForwardingPauseController.pausedUntilMs(context)
+    }
     var selectedRecord by remember { mutableStateOf<org.fossify.messages.forwarding.ForwardingHistoryRecord?>(null) }
     val timeFormat = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
     val isDark = org.fossify.messages.ui.compose.theme.LocalGatewayDark.current
@@ -344,6 +348,67 @@ fun DashboardContent(
                                 color = Color.White,
                                 maxLines = 1,
                                 softWrap = false
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 0b. 临时静音暂停提示条 / 快捷暂停控制
+        val nowMs = System.currentTimeMillis()
+        val isForwardPaused = pausedUntilMs > nowMs
+        item {
+            Surface(
+                color = if (isForwardPaused) GatewayOrange.copy(alpha = 0.14f) else if (isDark) Color(0xFF1A222D) else Color(0xFFF6F8FA),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(
+                    1.dp,
+                    if (isForwardPaused) GatewayOrange.copy(alpha = 0.35f) else if (isDark) DarkOutline else OutlineSoft
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    val resumeLabel = remember(pausedUntilMs) {
+                        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(pausedUntilMs))
+                    }
+                    Text(
+                        text = if (isForwardPaused) {
+                            "⏸️ 自动转发已临时暂停（至 $resumeLabel 自动恢复，本地照常收信）"
+                        } else {
+                            "🟢 自动转发实时运行中（支持下拉系统快捷磁贴一键静音 1 小时）"
+                        },
+                        fontSize = 12.sp,
+                        fontWeight = if (isForwardPaused) FontWeight.Bold else FontWeight.Medium,
+                        color = if (isForwardPaused) GatewayOrange else if (isDark) Color(0xFFD1D5DB) else TextSecondary,
+                        modifier = Modifier.weight(1f).padding(end = 8.dp)
+                    )
+                    Surface(
+                        onClick = {
+                            if (isForwardPaused) {
+                                org.fossify.messages.forwarding.ForwardingPauseController.resumeNow(context)
+                                Toast.makeText(context, "已立即恢复自动转发", Toast.LENGTH_SHORT).show()
+                            } else {
+                                org.fossify.messages.forwarding.ForwardingPauseController.pauseFor(context)
+                                Toast.makeText(context, "已临时暂停自动转发 1 小时（到点自动恢复）", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        color = if (isForwardPaused) GatewayOrange else if (isDark) Color(0xFF283444) else Color(0xFFE5E7EB),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.height(30.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 10.dp)) {
+                            Text(
+                                text = if (isForwardPaused) "立即恢复" else "暂停1小时",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (isForwardPaused) Color.White else if (isDark) Color.White else TextPrimary
                             )
                         }
                     }

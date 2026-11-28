@@ -55,15 +55,38 @@ class CallStateReceiver : BroadcastReceiver() {
                 val identityConflict =
                     (existingRingStart > 0L && prefs.getBoolean("receiving_conflict", false)) ||
                         (rememberedSubId >= 0 && subId >= 0 && rememberedSubId != subId)
+                val effectiveSubId = if (identityConflict) -1 else rememberedSubId.takeIf { it >= 0 } ?: subId
+                val alreadyPushedRinging = existingRingStart > 0L && prefs.getBoolean(KEY_RINGING_PUSHED, false)
+                val shouldPushRingingNow = callConfig.notifyOnRinging && num.isNotBlank() && !alreadyPushedRinging
+                val ringTimestamp = existingRingStart.takeIf { it > 0L } ?: now
                 prefs.edit()
                     .putBoolean("receiving_conflict", identityConflict)
                     .putString(KEY_LAST_NUMBER, num)
-                    .putInt(KEY_RECEIVING_SUB,
-                        if (identityConflict) -1 else rememberedSubId.takeIf { it >= 0 } ?: subId)
+                    .putInt(KEY_RECEIVING_SUB, effectiveSubId)
                     // Android may deliver the same state twice, with and without a number.
-                    .putLong(KEY_RING_START, existingRingStart.takeIf { it > 0L } ?: now)
+                    .putLong(KEY_RING_START, ringTimestamp)
                     .putBoolean(KEY_ANSWERED, false)
-                    .apply()
+                    .putBoolean(KEY_RINGING_PUSHED, alreadyPushedRinging || shouldPushRingingNow)
+                    .commit()
+                if (shouldPushRingingNow) {
+                    val pendingResult = goAsync()
+                    val appContext = context.applicationContext
+                    CoroutineScope(Dispatchers.IO).launch {
+                        try {
+                            dispatchCallNotification(
+                                context = appContext,
+                                callerNumber = num,
+                                isMissed = false,
+                                isRinging = true,
+                                durationSeconds = 0L,
+                                subId = effectiveSubId,
+                                timestamp = now
+                            )
+                        } finally {
+                            pendingResult.finish()
+                        }
+                    }
+                }
             }
 
             TelephonyManager.EXTRA_STATE_OFFHOOK -> {
@@ -72,9 +95,9 @@ class CallStateReceiver : BroadcastReceiver() {
                     prefs.edit()
                         .putBoolean(KEY_ANSWERED, true)
                         .putLong(KEY_CALL_START, now)
-                        .apply()
+                        .commit()
                 } else {
-                    prefs.edit().clear().apply()
+                    prefs.edit().clear().commit()
                 }
             }
 
@@ -88,8 +111,8 @@ class CallStateReceiver : BroadcastReceiver() {
                     if (identityConflict) -1
                     else prefs.getInt(KEY_RECEIVING_SUB, -1).takeIf { it >= 0 } ?: subId
 
-                // 立即重置暂态缓存
-                prefs.edit().clear().apply()
+                // 立即同步重置暂态缓存，防止进程被杀残留旧响铃状态
+                prefs.edit().clear().commit()
 
                 if (number.isNotBlank() && ringStart > 0L && now - ringStart <= MAX_CALL_AGE_MS) {
                     val pendingResult = goAsync()
@@ -150,15 +173,21 @@ class CallStateReceiver : BroadcastReceiver() {
         isMissed: Boolean,
         durationSeconds: Long,
         subId: Int,
-        timestamp: Long
+        timestamp: Long,
+        isRinging: Boolean = false,
     ) {
+        if (org.fossify.messages.forwarding.ForwardingPauseController.isPaused(context)) return
         val contactName = runCatching {
             context.getNameAndPhotoFromPhoneNumber(callerNumber).name
         }.getOrNull()?.takeIf { it.isNotBlank() && it != callerNumber }
 
         val contactDisplay = if (contactName != null) "$contactName ($callerNumber)" else callerNumber
         val timeFormatted = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(timestamp))
-        val eventTitle = if (isMissed) "【未接来电提醒】" else "【通话结束提醒】"
+        val eventTitle = when {
+            isRinging -> "【来电响铃提醒】"
+            isMissed -> "【未接来电提醒】"
+            else -> "【通话结束提醒】"
+        }
 
         val multiConfig = MultiForwardConfig(context)
         val slotName = ForwardingMessageFormatter.getSimSlotName(context, multiConfig, subId)
@@ -168,18 +197,31 @@ class CallStateReceiver : BroadcastReceiver() {
         val receiverNumber = ForwardingMessageFormatter.getReceiverNumber(context, multiConfig, subId)
 
         val defaultBody = buildString {
-            appendLine(if (isMissed) "🔴 $eventTitle" else "🟢 $eventTitle")
+            appendLine(when {
+                isRinging -> "🔔 $eventTitle"
+                isMissed -> "🔴 $eventTitle"
+                else -> "🟢 $eventTitle"
+            })
             appendLine("📞 来电号码：$contactDisplay")
-            appendLine(if (isMissed) "⏱️ 响铃时长：${durationSeconds}秒" else "⏱️ 通话时长：${durationSeconds}秒")
+            if (!isRinging) {
+                appendLine(if (isMissed) "⏱️ 响铃时长：${durationSeconds}秒" else "⏱️ 通话时长：${durationSeconds}秒")
+            } else {
+                appendLine("📣 状态：正在响铃呼叫中")
+            }
             appendLine("🕒 发生时间：$timeFormatted")
             appendLine("📶 接收卡槽：$simDesc")
             if (receiverNumber.isNotBlank()) appendLine("📱 本机接收号码：$receiverNumber")
         }.trim()
 
         val callConfig = CallForwardConfig(context)
+        val callTypeLabel = when {
+            isRinging -> "来电响铃"
+            isMissed -> "未接来电"
+            else -> "通话结束"
+        }
         val body = callConfig.customTemplate.takeIf(String::isNotBlank)?.let { template ->
             template
-                .replace("[type]", if (isMissed) "未接来电" else "通话结束")
+                .replace("[type]", callTypeLabel)
                 .replace("[number]", callerNumber)
                 .replace("[name]", contactName.orEmpty())
                 .replace("[caller]", contactDisplay)
@@ -188,7 +230,7 @@ class CallStateReceiver : BroadcastReceiver() {
                 .replace("[sim]", simDesc)
                 .replace("[receiver]", receiverNumber)
         } ?: defaultBody
-        val uniqueId = "call-${System.currentTimeMillis()}"
+        val uniqueId = if (isRinging) "call-ring-${System.currentTimeMillis()}" else "call-${System.currentTimeMillis()}"
         val allEnabledInstances = ChannelRepository.getInstance(context)
             .getEnabledInstances()
             .filterNot { it.id.startsWith("catalog:") }
@@ -213,7 +255,11 @@ class CallStateReceiver : BroadcastReceiver() {
                     )
                 }
         } else {
-            allEnabledInstances.forEach { instance ->
+            val nonSmsInstances = allEnabledInstances.filter {
+                it.channelType != org.fossify.messages.forwarding.ForwardingChannels.SMS_DIRECT &&
+                    it.channelType != org.fossify.messages.forwarding.ForwardingChannels.CHANNEL_GROUP
+            }
+            nonSmsInstances.forEach { instance ->
                 MultiChannelForwardWorker.enqueueSingle(
                     context = context,
                     sender = callerNumber,
@@ -230,7 +276,11 @@ class CallStateReceiver : BroadcastReceiver() {
             }
             val instanceTypes = allEnabledInstances.map { it.channelType }.toSet()
             multiConfig.enabledChannelIds()
-                .filterNot { it in instanceTypes }
+                .filterNot {
+                    it in instanceTypes ||
+                        it == org.fossify.messages.forwarding.ForwardingChannels.SMS_DIRECT ||
+                        it == org.fossify.messages.forwarding.ForwardingChannels.CHANNEL_GROUP
+                }
                 .forEach { target ->
                     MultiChannelForwardWorker.enqueueSingle(
                         context = context,
@@ -282,6 +332,7 @@ class CallStateReceiver : BroadcastReceiver() {
         private const val KEY_RING_START = "ring_start"
         private const val KEY_CALL_START = "call_start"
         private const val KEY_ANSWERED = "answered"
+        private const val KEY_RINGING_PUSHED = "ringing_pushed"
         private const val MAX_RING_AGE_MS = 15 * 60_000L
         private const val MAX_CALL_AGE_MS = 4 * 3600_000L
     }

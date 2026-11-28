@@ -36,7 +36,8 @@ enum class RemoteSourceType(val label: String, val emoji: String) {
     FEISHU("飞书长连接", "🕊️"),
     WECOM("企业微信长连接", "💬"),
     EMAIL("邮箱 IMAP", "📧"),
-    WEBSOCKET("WebSocket 客户端", "🔌");
+    WEBSOCKET("WebSocket 客户端", "🔌"),
+    MQTT("MQTT 物联网总线", "📡");
 
     companion object {
         fun fromString(value: String): RemoteSourceType? = entries.firstOrNull {
@@ -115,6 +116,7 @@ data class RemoteSourceInstance(
             RemoteSourceType.EMAIL -> credential("host").isNotBlank() && credential("user").isNotBlank() && credential("pass").isNotBlank()
             // 自建服务可以不启用鉴权；Token 与编辑页面保持为可选。
             RemoteSourceType.WEBSOCKET -> credential("url").isNotBlank()
+            RemoteSourceType.MQTT -> credential("brokerUrl").isNotBlank() && credential("commandTopic").isNotBlank()
         }
     }
 }
@@ -1064,6 +1066,14 @@ class RemoteSourceRepository internal constructor(
             val value = json.optString(key)
             if (!value.startsWith(ENC_PREFIX)) continue
             val decrypted = cipher.decrypt(value.removePrefix(ENC_PREFIX))
+            if (decrypted.isBlank()) {
+                CredentialHealth.markDecryptFailed(KEY_SOURCES)
+                SecurityAuditManager.logEvent(
+                    SecurityAuditEventType.SECRET_DECRYPT_FAILED,
+                    KEY_SOURCES,
+                    "failed to decrypt remote source credential field: $key"
+                )
+            }
             // 解密失败时保留 ENC 标记，防止下次持久化把密文本身再次加密。
             json.put(key, decrypted.ifBlank { value })
         }
@@ -1082,7 +1092,7 @@ class RemoteSourceRepository internal constructor(
         /** 需要落盘前加密的敏感字段名，加密与解密两侧共用同一份清单。 */
         private val SENSITIVE_CONFIG_KEYS = listOf(
             "secret", "relaySharedSecret", "botToken", "clientSecret",
-            "appSecret", "pass", "token", "botId"
+            "appSecret", "pass", "password", "token", "botId"
         )
 
         private const val HOUR_MS = 60 * 60 * 1000L

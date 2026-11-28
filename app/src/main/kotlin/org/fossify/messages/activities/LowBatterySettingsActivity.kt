@@ -38,6 +38,8 @@ class LowBatterySettingsActivity : SimpleActivity() {
             config.enableLowBatteryReminder = false
         }
         binding.lowBatteryEnableSwitch.isChecked = config.enableLowBatteryReminder
+        binding.lowBatteryPowerDisconnectSwitch.isChecked = config.enablePowerDisconnectReminder
+        binding.lowBatterySimHealthSwitch.isChecked = config.enableSimHealthAlert
         binding.lowBatteryThresholdSlider.value = config.lowBatteryThreshold.toFloat()
         binding.lowBatteryDeviceName.setText(config.lowBatteryDeviceName)
         binding.lowBatteryDeviceName.doAfterTextChanged { config.lowBatteryDeviceName = it?.toString().orEmpty() }
@@ -55,6 +57,34 @@ class LowBatterySettingsActivity : SimpleActivity() {
                 if (!isChecked) config.lowBatteryLastNotifiedLevel = -1
                 LowBatteryCheckWorker.sync(applicationContext)
             }
+        }
+
+        binding.lowBatteryPowerDisconnectSwitch.setOnCheckedChangeListener { _, isChecked ->
+            config.enablePowerDisconnectReminder = isChecked
+            LowBatteryCheckWorker.sync(applicationContext)
+            if (isChecked) {
+                org.fossify.messages.services.SmsKeepAliveService.ensureStarted(applicationContext)
+            }
+        }
+
+        binding.lowBatterySimHealthSwitch.setOnCheckedChangeListener { _, isChecked ->
+            config.enableSimHealthAlert = isChecked
+            if (isChecked) {
+                if (androidx.core.content.ContextCompat.checkSelfPermission(
+                        this,
+                        android.Manifest.permission.READ_PHONE_STATE
+                    ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                ) {
+                    androidx.core.app.ActivityCompat.requestPermissions(
+                        this,
+                        arrayOf(android.Manifest.permission.READ_PHONE_STATE),
+                        1092
+                    )
+                }
+                org.fossify.messages.helpers.HardwareAlertManager.resetKnownSimBaselineToCurrent(applicationContext)
+                org.fossify.messages.services.SmsKeepAliveService.ensureStarted(applicationContext)
+            }
+            LowBatteryCheckWorker.sync(applicationContext)
         }
 
         binding.lowBatteryThresholdSlider.addOnChangeListener { _, value, _ ->

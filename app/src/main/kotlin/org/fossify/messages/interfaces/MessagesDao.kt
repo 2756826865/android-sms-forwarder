@@ -126,6 +126,9 @@ interface MessagesDao {
     @Query("SELECT * FROM messages WHERE body LIKE :text ORDER BY date DESC LIMIT :limit")
     fun getMessagesWithText(text: String, limit: Int = 100): List<Message>
 
+    @Query("SELECT messages.* FROM messages LEFT OUTER JOIN recycle_bin_messages ON messages.id = recycle_bin_messages.id WHERE recycle_bin_messages.id IS NULL AND messages.is_scheduled = 0 AND messages.is_mms = 0 AND messages.type = 1 AND messages.read = 1 AND messages.date <= :cutoffSeconds ORDER BY messages.date ASC, messages.id ASC LIMIT :limit")
+    fun getReadExpiredInboxSmsCandidates(cutoffSeconds: Int, limit: Int = 300): List<Message>
+
     @Query("SELECT * FROM messages WHERE id = :id LIMIT 1")
     fun getMessageWithId(id: Long): Message?
 

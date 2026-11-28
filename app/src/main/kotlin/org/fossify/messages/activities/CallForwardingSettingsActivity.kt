@@ -45,6 +45,11 @@ class CallForwardingSettingsActivity : SimpleActivity() {
             }
         }
 
+        binding.callForwardSwitchRinging.isChecked = callConfig.notifyOnRinging
+        binding.callForwardSwitchRinging.setOnCheckedChangeListener { _, isChecked ->
+            callConfig.notifyOnRinging = isChecked
+        }
+
         binding.callForwardSwitchMissedOnly.isChecked = callConfig.missedCallOnly
         binding.callForwardSwitchMissedOnly.setOnCheckedChangeListener { _, isChecked ->
             callConfig.missedCallOnly = isChecked

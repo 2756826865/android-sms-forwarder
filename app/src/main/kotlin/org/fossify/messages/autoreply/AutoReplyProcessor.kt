@@ -40,8 +40,24 @@ object AutoReplyProcessor {
                     androidx.work.WorkManager.getInstance(context)
                         .enqueueUniqueWork("auto-reply-$sourceId", androidx.work.ExistingWorkPolicy.KEEP, request)
                         .result.get()
+                    AutoReplyHistoryStore.record(
+                        context = context,
+                        ruleName = prepared.ruleName,
+                        targetNumber = prepared.toSender,
+                        replyPreview = prepared.replyContent,
+                        status = "排队中",
+                        detail = if (prepared.delaySeconds > 0) "延迟 ${prepared.delaySeconds} 秒执行" else "立即执行",
+                    )
                 } catch (e: Exception) {
                     config.lastDecision = "自动回复排队失败，未提交发送"
+                    AutoReplyHistoryStore.record(
+                        context = context,
+                        ruleName = prepared.ruleName,
+                        targetNumber = prepared.toSender,
+                        replyPreview = prepared.replyContent,
+                        status = "排队失败",
+                        detail = e.javaClass.simpleName,
+                    )
                     throw e
                 }
             }

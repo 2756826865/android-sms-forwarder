@@ -315,6 +315,14 @@ class SmsRecoveryWorker(
                                 return@synchronized
                             }
 
+                            if (org.fossify.messages.forwarding.ForwardingPauseController.isPaused(applicationContext)) {
+                                if (!alreadyLocal && threadId > 0L) {
+                                    threadIdsToSync.add(threadId)
+                                    repairedAny = true
+                                }
+                                return@synchronized
+                            }
+
                     // alreadyLocal 但没登记过转发 = 降级路径"写了 Room 却没来得及转发"（P1-A 的洞）。
                     // 这种情形只补转发，**不重复通知、不消费远程指令**：降级路径本来就把这两件事
                     // 列为"明确不做"，恢复路径无权替它补做决定——远程指令会真的发出短信，是风险

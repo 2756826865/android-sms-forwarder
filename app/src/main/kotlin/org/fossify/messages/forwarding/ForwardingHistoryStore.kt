@@ -47,6 +47,19 @@ class ForwardingHistoryStore(context: Context) {
         readRecord(database, id)
     }
 
+    /**
+     * Checks whether any other non-test record for the same root SMS (`baseSmsKey` or `$baseSmsKey-...`,
+     * excluding `-netfailover`) has already succeeded or is still pending/active/unknown.
+     * Used by [NetworkFailoverSmsDirect] so paid fallback SMS only fires when ALL network dispatches failed!
+     */
+    fun hasNonFailedSiblingForSms(baseSmsKey: String, excludeRecordId: String = ""): Boolean = synchronized(lock) {
+        if (baseSmsKey.isBlank()) return false
+        database.rawQuery(
+            "SELECT 1 FROM history WHERE is_test = 0 AND record_id <> ? AND (work_id = ? OR work_id LIKE ?) AND work_id NOT LIKE ? AND status IN ('success','queued','waiting_network','running','retry','unknown') LIMIT 1",
+            arrayOf(excludeRecordId, baseSmsKey, "$baseSmsKey-%", "%-netfailover%")
+        ).use { it.moveToFirst() }
+    }
+
     fun pendingQueueRecords(limit: Int): List<ForwardingHistoryRecord> = synchronized(lock) {
         database.rawQuery("SELECT payload FROM history WHERE is_test = 0 AND status IN ('queued','waiting_network','retry','running','unknown') AND NOT EXISTS (SELECT 1 FROM queue_manual_retry_guard WHERE queue_manual_retry_guard.record_id = history.record_id) ORDER BY queue_checked_at ASC, updated_at ASC LIMIT ?",
             arrayOf(limit.coerceIn(1, 100).toString())).use { cursor -> buildList {

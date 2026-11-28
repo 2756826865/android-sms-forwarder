@@ -25,6 +25,8 @@ class LowBatteryCheckWorker(
 
     override suspend fun doWork(): Result {
         val config = Config(appContext)
+        runCatching { HardwareAlertManager.runPeriodicChecks(appContext) }
+        runCatching { ExpiredOtpCleaner.runIfDue(appContext) }
 
         if (!config.enableLowBatteryReminder) {
             return Result.success()
@@ -152,10 +154,11 @@ class LowBatteryCheckWorker(
 
         fun sync(context: Context) {
             val config = Config(context)
-            val hasTarget = if (config.hasLowBatteryInstanceSelection) {
-                config.lowBatteryChannelInstanceIds.isNotEmpty()
-            } else config.lowBatteryChannels.isNotEmpty()
-            if (config.enableLowBatteryReminder && hasTarget) {
+            val anyPeriodicFeature = config.enableLowBatteryReminder ||
+                config.enablePowerDisconnectReminder ||
+                config.enableSimHealthAlert ||
+                config.autoCleanExpiredOtpDays > 0
+            if (anyPeriodicFeature) {
                 schedule(context)
             } else {
                 WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_PERIODIC)

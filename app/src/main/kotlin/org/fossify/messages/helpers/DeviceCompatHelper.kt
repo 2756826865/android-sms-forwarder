@@ -307,8 +307,29 @@ object DeviceCompatHelper {
             Build.HOST.contains("harmony", ignoreCase = true)
     }
 
+    internal const val MIUI_OP_READ_NOTIFICATION_SMS = 10018
+
+    internal fun isMiuiNotificationSmsModeDenied(mode: Int): Boolean =
+        mode == android.app.AppOpsManager.MODE_IGNORED ||
+            mode == android.app.AppOpsManager.MODE_ERRORED ||
+            mode == 5 // MIUI custom MODE_ASK when explicitly gated
+
+    /**
+     * Pure policy helper for unit testing:
+     * When the app already holds the Default SMS Role (`ROLE_SMS`), Android's `InboundSmsHandler`
+     * delivers 10086/carrier/OTP SMS directly via `SMS_DELIVER` without consulting MIUI's `10018`
+     * AppOp, while MIUI/HyperOS hides or greys out the "通知类短信" toggle for the default SMS app
+     * and leaves `10018` in `MODE_IGNORED` / `MODE_ASK`. Never show a false-positive warning then.
+     */
+    internal fun shouldWarnMiuiNotificationSms(
+        isMiuiDevice: Boolean,
+        isDefaultSms: Boolean,
+        opMode: Int,
+    ): Boolean = isMiuiDevice && !isDefaultSms && isMiuiNotificationSmsModeDenied(opMode)
+
     fun isNotificationSmsDenied(context: Context): Boolean {
         if (!isMiui()) return false
+        if (isDefaultSmsApp(context)) return false
         return try {
             val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as android.app.AppOpsManager
             val method = android.app.AppOpsManager::class.java.getMethod(
@@ -317,27 +338,52 @@ object DeviceCompatHelper {
                 Int::class.javaPrimitiveType,
                 String::class.java
             )
-            // 10008 is Xiaomi HyperOS/MIUI OP_READ_NOTIFICATION_SMS
-            val mode = method.invoke(appOps, 10008, android.os.Process.myUid(), context.packageName) as Int
-            mode != android.app.AppOpsManager.MODE_ALLOWED
+            // Note: 10008 in MIUI is OP_AUTO_START; 10018 is OP_READ_NOTIFICATION_SMS!
+            val mode = method.invoke(
+                appOps,
+                MIUI_OP_READ_NOTIFICATION_SMS,
+                android.os.Process.myUid(),
+                context.packageName
+            ) as Int
+            shouldWarnMiuiNotificationSms(
+                isMiuiDevice = true,
+                isDefaultSms = false,
+                opMode = mode,
+            )
         } catch (_: Exception) {
             false
         }
     }
 
     fun openMiuiPermissionEditor(context: Context): Boolean {
-        return runCatching {
-            val intent = Intent("miui.intent.action.APP_PERM_EDITOR").apply {
+        val uid = android.os.Process.myUid()
+        val candidates = listOf(
+            Intent("miui.intent.action.APP_PERM_EDITOR").apply {
                 setClassName("com.miui.securitycenter", "com.miui.permcenter.permissions.PermissionsEditorActivity")
                 putExtra("extra_pkgname", context.packageName)
+                putExtra("extra_package_uid", uid)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+            Intent("miui.intent.action.APP_PERM_EDITOR").apply {
+                setClassName("com.miui.securitycenter", "com.miui.permcenter.permissions.AppPermissionsEditorActivity")
+                putExtra("extra_pkgname", context.packageName)
+                putExtra("extra_package_uid", uid)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+            Intent("miui.intent.action.APP_PERM_EDITOR").apply {
+                setPackage("com.miui.securitycenter")
+                putExtra("extra_pkgname", context.packageName)
+                putExtra("extra_package_uid", uid)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+        )
+        for (intent in candidates) {
+            if (runCatching { context.startActivity(intent); true }.getOrDefault(false)) {
+                return true
             }
-            context.startActivity(intent)
-            true
-        }.getOrElse {
-            openAppDetails(context)
-            false
         }
+        openAppDetails(context)
+        return false
     }
 
     fun isBatteryOptimizationIgnored(context: Context): Boolean {
@@ -382,9 +428,13 @@ object DeviceCompatHelper {
     }
 
     fun openAppDetails(context: Context) {
-        context.startActivity(
-            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
-        )
+        runCatching {
+            context.startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
+        }
     }
 
     fun getAdbFixCommand(packageName: String): String {

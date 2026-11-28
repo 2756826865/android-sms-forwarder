@@ -8,8 +8,11 @@ import java.io.File
 
 /** Local encrypted journal; never a portable backup or a promise of cross-store atomicity. */
 internal object ConfigRestoreGuard {
-    private val names = listOf("Prefs", "multi_channel_forwarding", "pushplus_forwarding", "forwarding_rules",
-        "sms_auto_reply", "remote_sms_command", "remote_source_repository_prefs") + BackupPreferences.portableKeys.keys
+    private val names = listOf(
+        "Prefs", "multi_channel_forwarding", "pushplus_forwarding", "forwarding_rules",
+        "sms_auto_reply", "remote_sms_command", "remote_source_repository_prefs",
+        "keep_number_scheduler",
+    ) + BackupPreferences.portableKeys.keys
     private fun configKeys(name: String): Set<String>? = when (name) {
         "remote_sms_command" -> setOf("enabled", "authorized_numbers", "custom_prefix")
         "remote_source_repository_prefs" -> setOf("remote_sources", "auto_backfilled_whitelist_ids")

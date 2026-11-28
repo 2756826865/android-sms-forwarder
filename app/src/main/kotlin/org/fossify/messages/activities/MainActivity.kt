@@ -283,7 +283,6 @@ class MainActivity : SimpleActivity() {
         handlePermission(PERMISSION_READ_SMS) { hasReadSms ->
             if (hasReadSms) {
                 ensureReceiveSmsPermission()
-                ensureMiuiNotificationSmsPermission()
                 conversationsViewModel?.refresh(isInitial = false)
             }
         }
@@ -702,23 +701,9 @@ class MainActivity : SimpleActivity() {
         handlePermission(PERMISSION_READ_SMS) { hasReadSms ->
             if (hasReadSms) {
                 ensureReceiveSmsPermission()
-                ensureMiuiNotificationSmsPermission()
             }
             initMessenger()
             registerConversationEvents()
-        }
-    }
-
-    private fun ensureMiuiNotificationSmsPermission() {
-        if (org.fossify.messages.helpers.DeviceCompatHelper.isMiui() &&
-            org.fossify.messages.helpers.DeviceCompatHelper.isNotificationSmsDenied(this)) {
-            runCatching {
-                androidx.core.app.ActivityCompat.requestPermissions(
-                    this,
-                    arrayOf("com.miui.permission.READ_NOTIFICATION_SMS"),
-                    10008
-                )
-            }
         }
     }
 

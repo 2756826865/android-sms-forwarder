@@ -147,6 +147,8 @@ data class ForwardingRule(
     val actions: List<ForwardingRuleAction> = emptyList(),
     val customTemplate: String = "",
     val regexReplacements: List<RegexReplacement> = emptyList(),
+    /** 命中本规则后停止继续评估后续更低优先级的规则（默认 false 保持多规则并集兼容）。 */
+    val stopOnMatch: Boolean = false,
 
     // 免打扰设置 (Do Not Disturb)
     val doNotDisturbEnabled: Boolean = false,
@@ -325,6 +327,10 @@ class ForwardingRuleEngine(
                         )
                     }
                 }
+            }
+            if (rule.stopOnMatch) {
+                diagnostics.add("$prefix：已开启命中即停止，跳过后续低优规则")
+                break
             }
         }
 
@@ -586,6 +592,7 @@ class ForwardingRulesConfig internal constructor(
                         rule.actions.forEach { put(it.toJson()) }
                     })
                     .put("customTemplate", rule.customTemplate)
+                    .put("stopOnMatch", rule.stopOnMatch)
                     .put("regexReplacements", JSONArray().apply {
                         rule.regexReplacements.forEach { put(it.toJson()) }
                     })
@@ -647,6 +654,7 @@ class ForwardingRulesConfig internal constructor(
                 }
 
                 val customTemplate = item.optString("customTemplate")
+                val stopOnMatch = item.optBoolean("stopOnMatch", false)
                 val regexReplacements = buildList {
                     val repArray = item.optJSONArray("regexReplacements") ?: return@buildList
                     for (i in 0 until repArray.length()) {
@@ -722,6 +730,7 @@ class ForwardingRulesConfig internal constructor(
                         conditions = resolvedConditions,
                         actions = resolvedActions,
                         customTemplate = customTemplate,
+                        stopOnMatch = stopOnMatch,
                         regexReplacements = regexReplacements,
                         doNotDisturbEnabled = dndEnabled,
                         dndStart = dndStart,

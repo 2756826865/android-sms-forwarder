@@ -142,6 +142,7 @@ val ALL_CHANNEL_TYPE_DEFINITIONS = listOf(
     ChannelTypeDefinition(ForwardingChannels.GOTIFY, "Gotify 消息推送", "自建 Gotify 服务即时推送", "🚀", ChannelCategory.INSTANT),
     ChannelTypeDefinition(ForwardingChannels.NTFY, "ntfy 推送", "支持官方或自建 ntfy 服务与独立 Topic", "📣", ChannelCategory.INSTANT),
     ChannelTypeDefinition(ForwardingChannels.WEBSOCKET, "WebSocket 客户端", "通过自建 WebSocket 或 HTTP 服务转发", "🔌", ChannelCategory.INSTANT),
+    ChannelTypeDefinition(ForwardingChannels.MQTT, "MQTT 物联网总线", "通过 MQTT 3.1.1 (TCP/TLS) 推送至 HomeAssistant / EMQX", "📡", ChannelCategory.INSTANT),
     ChannelTypeDefinition(ForwardingChannels.EMAIL, "邮件消息 (SMTP)", "标准 SMTP 协议发信 (SSL/STARTTLS)", "📧", ChannelCategory.CLOUD),
     ChannelTypeDefinition(ForwardingChannels.TENCENT_CLOUD, "腾讯云自定义告警", "向配置的腾讯云告警 Webhook 提交消息", "☁️", ChannelCategory.CLOUD),
     ChannelTypeDefinition(ForwardingChannels.SMS_DIRECT, "短信直发 (SIM 转发)", "通过本机备用 SIM 卡向指定手机转发", "📱", ChannelCategory.CLOUD),
@@ -287,6 +288,11 @@ fun getChannelTutorial(channelId: String): String = when (channelId) {
         2. 填写 wss://、ws://、https:// 或 http:// 服务地址
         3. 服务需要鉴权时填写 Token，并先使用测试按钮验证连接
     """.trimIndent()
+    ForwardingChannels.MQTT -> """
+        1. 支持标准 MQTT 3.1.1 Broker（如 HomeAssistant Mosquitto、EMQX、群晖 NAS）
+        2. 填写 Broker 地址：明文用 tcp://IP:1883，TLS 加密用 ssl://域名:8883
+        3. 填写发布 Topic（如 sms/inbox）及可选账号密码，推荐选择 QoS 1 确保送达确认
+    """.trimIndent()
     ForwardingChannels.TELEGRAM -> """
         1. Telegram 搜索 @BotFather 发送 /newbot 创建机器人获取 Bot Token
         2. 搜索 @userinfobot 获取您的 Chat ID
@@ -419,6 +425,11 @@ fun getInstanceSummary(instance: ForwardingChannelInstance): String {
         ForwardingChannels.SERVERCHAN3 -> {
             val key = instance.optString("sendKey")
             if (key.isNotBlank()) "SendKey: ${key.take(8)}***" else "未配置 SendKey"
+        }
+        ForwardingChannels.MQTT -> {
+            val broker = instance.optString("brokerUrl")
+            val topic = instance.optString("topic")
+            if (broker.isNotBlank() && topic.isNotBlank()) "${broker.take(22)} → $topic" else "未配置 MQTT"
         }
         else -> "已配置"
     }
@@ -1098,6 +1109,7 @@ fun InstanceEditorDialog(
                 ForwardingChannels.GOTIFY -> existingInstance?.optString("serverUrl") ?: ""
                 ForwardingChannels.NTFY -> existingInstance?.optString("serverUrl") ?: "https://ntfy.sh"
                 ForwardingChannels.SERVERCHAN3 -> existingInstance?.optString("sendKey") ?: ""
+                ForwardingChannels.MQTT -> existingInstance?.optString("brokerUrl") ?: "tcp://192.168.1.10:1883"
                 else -> ""
             }
         )
@@ -1122,6 +1134,7 @@ fun InstanceEditorDialog(
                 ForwardingChannels.GOTIFY -> existingInstance?.optString("token") ?: ""
                 ForwardingChannels.NTFY -> existingInstance?.optString("topic") ?: ""
                 ForwardingChannels.SERVERCHAN3 -> existingInstance?.optString("tags") ?: ""
+                ForwardingChannels.MQTT -> existingInstance?.optString("topic") ?: "sms/inbox"
                 else -> ""
             }
         )
@@ -1138,6 +1151,7 @@ fun InstanceEditorDialog(
                 ForwardingChannels.NTFY -> existingInstance?.optString("token") ?: ""
                 ForwardingChannels.DINGTALK -> existingInstance?.optString("clientId") ?: ""
                 ForwardingChannels.TELEGRAM -> existingInstance?.optString("customHost") ?: ""
+                ForwardingChannels.MQTT -> existingInstance?.optString("username") ?: ""
                 else -> ""
             }
         )
@@ -1154,10 +1168,13 @@ fun InstanceEditorDialog(
                 ForwardingChannels.EMAIL -> existingInstance?.optString("recipients") ?: ""
                 ForwardingChannels.NTFY -> existingInstance?.optString("priority") ?: "default"
                 ForwardingChannels.DINGTALK -> existingInstance?.optString("clientSecret") ?: ""
+                ForwardingChannels.MQTT -> existingInstance?.optString("password") ?: ""
                 else -> ""
             }
         )
     }
+    var mqttQos by remember { mutableIntStateOf(existingInstance?.optInt("qos", 1)?.coerceIn(0, 1) ?: 1) }
+    var mqttRetain by remember { mutableStateOf(existingInstance?.optBoolean("retain", false) ?: false) }
 
     var f5 by remember {
         mutableStateOf(
@@ -1284,6 +1301,7 @@ fun InstanceEditorDialog(
         ForwardingChannels.GOTIFY -> f1.isNotBlank() && f2.isNotBlank()
         ForwardingChannels.NTFY -> f1.isNotBlank() && f2.isNotBlank()
         ForwardingChannels.SERVERCHAN3 -> f1.isNotBlank()
+        ForwardingChannels.MQTT -> f1.isNotBlank() && f2.isNotBlank()
         else -> false
     }
 
@@ -1358,6 +1376,9 @@ fun InstanceEditorDialog(
             ForwardingChannels.NTFY -> configJson.put("serverUrl", f1).put("topic", f2).put("token", f3)
                 .put("priority", f4).put("tags", f5).put("clickUrl", f6)
             ForwardingChannels.SERVERCHAN3 -> configJson.put("sendKey", f1).put("tags", f2)
+            ForwardingChannels.MQTT -> configJson.put("brokerUrl", f1.trim()).put("topic", f2.trim())
+                .put("username", f3.trim()).put("password", f4)
+                .put("qos", mqttQos).put("retain", mqttRetain)
             else -> configJson.put("webhook", f1)
         }
         return ForwardingChannelInstance(
@@ -1420,9 +1441,14 @@ fun InstanceEditorDialog(
                                             ForwardingChannels.BARK -> "https://api.day.app"
                                             ForwardingChannels.EMAIL -> "smtp.qq.com"
                                             ForwardingChannels.NTFY -> "https://ntfy.sh"
+                                            ForwardingChannels.MQTT -> "tcp://192.168.1.10:1883"
                                             else -> ""
                                         }
-                                        f2 = if (def.type == ForwardingChannels.QQ) "qmsg" else ""
+                                        f2 = when (def.type) {
+                                            ForwardingChannels.QQ -> "qmsg"
+                                            ForwardingChannels.MQTT -> "sms/inbox"
+                                            else -> ""
+                                        }
                                         f3 = ""
                                         f4 = when (def.type) {
                                             ForwardingChannels.WECOM, ForwardingChannels.WECOM_APP -> "@all"
@@ -1985,6 +2011,53 @@ fun InstanceEditorDialog(
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
+                    ForwardingChannels.MQTT -> {
+                        OutlinedTextField(
+                            value = f1,
+                            onValueChange = { f1 = it },
+                            label = { Text("MQTT Broker 地址") },
+                            placeholder = { Text("tcp://192.168.1.10:1883 或 ssl://broker:8883") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = f2,
+                            onValueChange = { f2 = it },
+                            label = { Text("发布 Topic 主题") },
+                            placeholder = { Text("例如 sms/inbox") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = f3,
+                            onValueChange = { f3 = it },
+                            label = { Text("账号 Username（选填）") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = f4,
+                            onValueChange = { f4 = it },
+                            label = { Text("密码 Password（选填）") },
+                            visualTransformation = secretVisualTransformation,
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("QoS 级别：", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            listOf(0 to "QoS 0 (最多一次)", 1 to "QoS 1 (确认送达)").forEach { (q, label) ->
+                                FilterChip(selected = mqttQos == q, onClick = { mqttQos = q }, label = { Text(label, fontSize = 11.sp) })
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("保留消息 (Retain)", fontSize = 13.sp)
+                            Switch(checked = mqttRetain, onCheckedChange = { mqttRetain = it })
+                        }
+                    }
                     else -> {
                         OutlinedTextField(value = f1, onValueChange = { f1 = it }, label = { Text("Webhook 地址") }, modifier = Modifier.fillMaxWidth())
                     }
@@ -2271,6 +2344,15 @@ fun ForwardSettingsDialog(onDismiss: () -> Unit) {
     var smsDirectRateLimitEnabled by remember { mutableStateOf(config.smsDirectRateLimitEnabled) }
     var smsDirectMinuteLimitText by remember { mutableStateOf(config.smsDirectMinuteLimit.toString()) }
     var smsDirectHourLimitText by remember { mutableStateOf(config.smsDirectHourLimit.toString()) }
+    var smsDirectNetworkFailoverEnabled by remember { mutableStateOf(config.smsDirectNetworkFailoverEnabled) }
+    var smsDirectFailoverOtpOnly by remember { mutableStateOf(config.smsDirectFailoverOtpOnly) }
+    var smsDirectFailoverDailyLimitText by remember { mutableStateOf(config.smsDirectFailoverDailyLimit.toString()) }
+    var burstProtectionEnabled by remember { mutableStateOf(config.burstProtectionEnabled) }
+    var burstThresholdCount by remember { mutableIntStateOf(config.burstThresholdCount) }
+    var richBotCardEnabled by remember { mutableStateOf(config.richBotCardEnabled) }
+    var forwardMmsSummary by remember { mutableStateOf(config.forwardMmsSummary) }
+    val appConfig = remember { org.fossify.messages.helpers.Config.newInstance(context) }
+    var autoCleanOtpDays by remember { mutableIntStateOf(appConfig.autoCleanExpiredOtpDays) }
     var rootEnhancementEnabled by remember { mutableStateOf(config.rootEnhancementEnabled) }
     var rootCheckRunning by remember { mutableStateOf(false) }
     var rootStatusText by remember { mutableStateOf("尚未检测 Root") }
@@ -2288,6 +2370,7 @@ fun ForwardSettingsDialog(onDismiss: () -> Unit) {
         val parsedMin = (smsDirectMinuteLimitText.toIntOrNull() ?: MultiForwardConfig.DEFAULT_SMS_DIRECT_MINUTE_LIMIT).coerceIn(1, parsedHour.coerceAtMost(200))
         config.smsDirectHourLimit = parsedHour
         config.smsDirectMinuteLimit = parsedMin
+        config.smsDirectFailoverDailyLimit = (smsDirectFailoverDailyLimitText.toIntOrNull() ?: 5).coerceIn(1, 50)
         onDismiss()
     }
 
@@ -2494,6 +2577,145 @@ fun ForwardSettingsDialog(onDismiss: () -> Unit) {
                                 label = { Text("1小时上限(条)") },
                                 placeholder = { Text("30") },
                                 singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("假 Wi-Fi / 网络终态失败自动降级短信直发", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            Text(
+                                "当所有网络通道均彻底失败（如路由器断网但仍连着 Wi-Fi）时，自动调用短信直发兜底（单条短信最多触发 1 次）",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = smsDirectNetworkFailoverEnabled,
+                            onCheckedChange = {
+                                smsDirectNetworkFailoverEnabled = it
+                                config.smsDirectNetworkFailoverEnabled = it
+                            }
+                        )
+                    }
+                    if (smsDirectNetworkFailoverEnabled) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(start = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text("仅验证码短信触发降级直发", fontSize = 12.5.sp)
+                                Text("过滤营销通知，只对提取出验证码的短信执行兜底发信", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Switch(
+                                checked = smsDirectFailoverOtpOnly,
+                                onCheckedChange = {
+                                    smsDirectFailoverOtpOnly = it
+                                    config.smsDirectFailoverOtpOnly = it
+                                }
+                            )
+                        }
+                        OutlinedTextField(
+                            value = smsDirectFailoverDailyLimitText,
+                            onValueChange = { smsDirectFailoverDailyLimitText = it.filter(Char::isDigit).take(2) },
+                            label = { Text("降级短信直发每日硬上限 (1~50 条)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().padding(start = 8.dp)
+                        )
+                    }
+                }
+
+                // 2c. 机器人富文本卡片、防轰炸聚合、彩信摘要与过期验证码自动清理
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text("消息呈现与防轰炸保护", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("钉钉 / 飞书 / 企微富文本高亮卡片", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            Text("自动生成 Markdown 交互式卡片，顶部醒目高亮验证码与【品牌签名】", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = richBotCardEnabled,
+                            onCheckedChange = {
+                                richBotCardEnabled = it
+                                config.richBotCardEnabled = it
+                            }
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("防短信轰炸自动折叠摘要推送", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            Text("平时 0ms 秒发；30 秒内突发超过阈值时自动折叠为 15 秒汇总卡片，保护群机器人免遭限流封禁（本机收件箱 100% 保留）", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = burstProtectionEnabled,
+                            onCheckedChange = {
+                                burstProtectionEnabled = it
+                                config.burstProtectionEnabled = it
+                            }
+                        )
+                    }
+                    if (burstProtectionEnabled) {
+                        Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("30 秒触发折叠阈值", fontSize = 12.sp)
+                            Text("$burstThresholdCount 条", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = BrandGreen)
+                        }
+                        Slider(
+                            value = burstThresholdCount.toFloat(),
+                            onValueChange = {
+                                val v = it.toInt().coerceIn(5, 30)
+                                burstThresholdCount = v
+                                config.burstThresholdCount = v
+                            },
+                            valueRange = 5f..30f,
+                            steps = 24,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("彩信 (MMS) 文本与附件摘要转发", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            Text("收到运营商彩信报刊/多媒体账单时，提取主题、文本片段与附件类型推送通知", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = forwardMmsSummary,
+                            onCheckedChange = {
+                                forwardMmsSummary = it
+                                config.forwardMmsSummary = it
+                            }
+                        )
+                    }
+                    Text("过期纯验证码短信自动清理（自动豁免银行账单/余额/快递取件码）", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        listOf(0 to "关闭", 7 to "7天前", 15 to "15天前", 30 to "30天前").forEach { (days, label) ->
+                            FilterChip(
+                                selected = autoCleanOtpDays == days,
+                                onClick = {
+                                    autoCleanOtpDays = days
+                                    appConfig.autoCleanExpiredOtpDays = days
+                                    org.fossify.messages.helpers.LowBatteryCheckWorker.sync(context.applicationContext)
+                                },
+                                label = { Text(label, fontSize = 11.5.sp) },
                                 modifier = Modifier.weight(1f)
                             )
                         }

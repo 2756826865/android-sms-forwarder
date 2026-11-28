@@ -26,6 +26,7 @@ data class RuleEditorUiState(
     val conditions: List<ForwardingRuleCondition> = emptyList(),
     val actions: List<ForwardingRuleAction> = emptyList(),
     val customTemplate: String = "",
+    val stopOnMatch: Boolean = false,
     val regexReplacements: List<RegexReplacement> = emptyList(),
     val doNotDisturbEnabled: Boolean = false,
     val dndStart: String = "22:00",

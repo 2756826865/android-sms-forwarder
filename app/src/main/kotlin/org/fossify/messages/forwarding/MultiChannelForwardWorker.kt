@@ -286,6 +286,9 @@ class MultiChannelForwardWorker(
         val targetInstanceId = inputData.getString(KEY_INSTANCE_ID).orEmpty()
         val ruleId = inputData.getString(KEY_RULE_ID).orEmpty()
         val actionId = inputData.getString(KEY_ACTION_ID).orEmpty()
+        val isNetworkFailover = inputData.getBoolean(KEY_IS_NETWORK_FAILOVER, false)
+        val maskOtp = config.enablePrivacyMask && config.maskVerificationCode
+        val rawSmsForExtract = if (maskOtp || inputData.getBoolean(KEY_BODY_ALREADY_RENDERED, false)) "" else body
 
         var outcomeUnknown = false
         val successes = mutableListOf<String>()
@@ -368,7 +371,7 @@ class MultiChannelForwardWorker(
                 history.markSkipped(historyRecordId, "目标通道实例已停用 (${instance.name})")
                 return@withContext Result.success()
             }
-            if (!isTest && instance.channelType == ForwardingChannels.SMS_DIRECT &&
+            if (!isTest && !isNetworkFailover && instance.channelType == ForwardingChannels.SMS_DIRECT &&
                 instance.optBoolean("onlyOnNoNetwork", config.smsDirectOnlyOnNoNetwork) && isNetworkAvailable()
             ) {
                 history.markSkipped(historyRecordId, "网络已通过系统验证，短信直发实例仅在断网时发送")
@@ -399,7 +402,14 @@ class MultiChannelForwardWorker(
                     ForwardingChannels.WECOM_BOT -> {
                         val webhook = instance.optString("webhook")
                         check(webhook.isNotBlank()) { "企微群机器人 Webhook 未配置" }
-                        sendWeComBot(webhook, textOnlyContent)
+                        sendWeComBot(
+                            webhook = webhook,
+                            content = textOnlyContent,
+                            title = title,
+                            rawSmsBody = rawSmsForExtract,
+                            richEnabled = instance.optBoolean("richCard", config.richBotCardEnabled),
+                            maskCode = maskOtp,
+                        )
                     }
                     ForwardingChannels.WECOM_STREAM -> {
                         val chatId = instance.optString("chatId")
@@ -415,13 +425,29 @@ class MultiChannelForwardWorker(
                         val webhook = instance.optString("webhook")
                         val secret = instance.optString("secret")
                         check(webhook.isNotBlank()) { "钉钉群机器人 Webhook 未配置" }
-                        sendDingTalk(webhook, secret, textOnlyContent)
+                        sendDingTalk(
+                            webhook = webhook,
+                            secret = secret,
+                            content = textOnlyContent,
+                            title = title,
+                            rawSmsBody = rawSmsForExtract,
+                            richEnabled = instance.optBoolean("richCard", config.richBotCardEnabled),
+                            maskCode = maskOtp,
+                        )
                     }
                     ForwardingChannels.FEISHU, ForwardingChannels.FEISHU_BOT -> {
                         val webhook = instance.optString("webhook")
                         val secret = instance.optString("secret")
                         check(webhook.isNotBlank()) { "飞书群机器人 Webhook 未配置" }
-                        sendFeishu(webhook, secret, textOnlyContent)
+                        sendFeishu(
+                            webhook = webhook,
+                            secret = secret,
+                            content = textOnlyContent,
+                            title = title,
+                            rawSmsBody = rawSmsForExtract,
+                            richEnabled = instance.optBoolean("richCard", config.richBotCardEnabled),
+                            maskCode = maskOtp,
+                        )
                     }
                     ForwardingChannels.FEISHU_APP -> {
                         val appId = instance.optString("appId")
@@ -451,8 +477,8 @@ class MultiChannelForwardWorker(
                             true,
                             level = instance.optString("level", "active"),
                             group = instance.optString("group", ""),
-                            autoCopyCode = instance.optBoolean("autoCopyCode", true),
-                            rawSmsBody = body
+                            autoCopyCode = instance.optBoolean("autoCopyCode", true) && !maskOtp,
+                            rawSmsBody = rawSmsForExtract
                         )
                     }
                     ForwardingChannels.CUSTOM_WEBHOOK -> {
@@ -520,6 +546,26 @@ class MultiChannelForwardWorker(
                             content = content
                         )
                     }
+                    ForwardingChannels.MQTT -> {
+                        val brokerUrl = instance.optString("brokerUrl")
+                        val topic = instance.optString("topic")
+                        check(brokerUrl.isNotBlank() && topic.isNotBlank()) { "MQTT Broker 地址或 Topic 未配置" }
+                        val mqttPayload = JSONObject()
+                            .put("title", title)
+                            .put("content", content)
+                            .put("sender", sender)
+                            .put("time", receivedAt)
+                            .toString()
+                        MqttProtocol.publishOnce(
+                            brokerUrl = brokerUrl,
+                            topic = topic,
+                            payload = mqttPayload,
+                            username = instance.optString("username"),
+                            password = instance.optString("password"),
+                            qos = instance.optInt("qos", 1),
+                            retain = instance.optBoolean("retain", false),
+                        )
+                    }
                     ForwardingChannels.EMAIL -> {
                         val host = instance.optString("host")
                         val port = instance.optInt("port", 465)
@@ -579,7 +625,7 @@ class MultiChannelForwardWorker(
 
         // 短信直发逻辑
         if (shouldRun(ForwardingChannels.SMS_DIRECT, config.smsDirectEnabled)) {
-            if (onlyOnNoNetwork && !isTest) {
+            if (onlyOnNoNetwork && !isTest && !isNetworkFailover) {
                 // 仅断网时发送模式
                 if (!networkAvailable) {
                     runChannel("短信直发", ForwardingChannels.SMS_DIRECT) {
@@ -589,7 +635,7 @@ class MultiChannelForwardWorker(
                     skippedReasons += "网络已通过系统验证，跳过仅断网短信直发"
                 }
             } else {
-                // 始终发送模式
+                // 始终发送模式或断网降级模式
                 runChannel("短信直发", ForwardingChannels.SMS_DIRECT) {
                     sendSmsDirect(config.smsDirectPhone(), textOnlyContent, subscriptionId, isTest = isTest)
                 }
@@ -617,16 +663,16 @@ class MultiChannelForwardWorker(
             )
         }
         if (shouldRun(ForwardingChannels.WECOM_BOT, config.weComBotEnabled)) runChannel("企业微信群机器人", ForwardingChannels.WECOM_BOT) {
-            sendWeComBot(config.weComBotWebhook(), textOnlyContent)
+            sendWeComBot(config.weComBotWebhook(), textOnlyContent, title, rawSmsForExtract, config.richBotCardEnabled, maskOtp)
         }
         if (shouldRun(ForwardingChannels.FEISHU_APP, config.feishuAppEnabled)) runChannel("飞书自建应用", ForwardingChannels.FEISHU_APP) {
             sendFeishuApp(config.feishuAppId(), config.feishuAppSecret(), config.feishuReceiveId(), title, content)
         }
         if (shouldRun(ForwardingChannels.FEISHU_BOT, config.feishuEnabled)) runChannel("飞书群机器人", ForwardingChannels.FEISHU_BOT) {
-            sendFeishu(config.feishuWebhook(), config.feishuSecret(), textOnlyContent)
+            sendFeishu(config.feishuWebhook(), config.feishuSecret(), textOnlyContent, title, rawSmsForExtract, config.richBotCardEnabled, maskOtp)
         }
         if (shouldRun(ForwardingChannels.DINGTALK, config.dingTalkEnabled)) runChannel("钉钉群机器人", ForwardingChannels.DINGTALK) {
-            sendDingTalk(config.dingTalkWebhook(), config.dingTalkSecret(), textOnlyContent)
+            sendDingTalk(config.dingTalkWebhook(), config.dingTalkSecret(), textOnlyContent, title, rawSmsForExtract, config.richBotCardEnabled, maskOtp)
         }
         if (shouldRun(ForwardingChannels.BARK, config.barkEnabled)) runChannel("Bark", ForwardingChannels.BARK) {
             sendBark(
@@ -637,8 +683,8 @@ class MultiChannelForwardWorker(
                 config.barkAllowHttp,
                 level = config.barkLevel,
                 group = config.barkGroup,
-                autoCopyCode = config.barkAutoCopyCode,
-                rawSmsBody = body
+                autoCopyCode = config.barkAutoCopyCode && !maskOtp,
+                rawSmsBody = rawSmsForExtract
             )
         }
         if (shouldRun(ForwardingChannels.WEBSOCKET, config.websocketEnabled)) runChannel("WebSocket客户端", ForwardingChannels.WEBSOCKET) {
@@ -694,7 +740,7 @@ class MultiChannelForwardWorker(
                     ruleAllowedChannels.contains(instance.channelType)
                 )
             if (!isInstanceTargeted) continue
-                    val smsDirect = !isTest && instance.channelType == ForwardingChannels.SMS_DIRECT
+                    val smsDirect = !isTest && !isNetworkFailover && instance.channelType == ForwardingChannels.SMS_DIRECT
                     if (
                         smsDirect &&
                 instance.optBoolean("onlyOnNoNetwork", config.smsDirectOnlyOnNoNetwork) && isNetworkAvailable()
@@ -723,7 +769,14 @@ class MultiChannelForwardWorker(
                     ForwardingChannels.WECOM_BOT -> {
                         val webhook = instance.optString("webhook")
                         check(webhook.isNotBlank()) { "企微群机器人 Webhook 未配置" }
-                        sendWeComBot(webhook, textOnlyContent)
+                        sendWeComBot(
+                            webhook = webhook,
+                            content = textOnlyContent,
+                            title = title,
+                            rawSmsBody = rawSmsForExtract,
+                            richEnabled = instance.optBoolean("richCard", config.richBotCardEnabled),
+                            maskCode = maskOtp,
+                        )
                     }
                     ForwardingChannels.WECOM_STREAM -> {
                         val chatId = instance.optString("chatId")
@@ -739,18 +792,29 @@ class MultiChannelForwardWorker(
                         val webhook = instance.optString("webhook")
                         val secret = instance.optString("secret")
                         check(webhook.isNotBlank()) { "钉钉群机器人 Webhook 未配置" }
-                        sendDingTalk(webhook, secret, textOnlyContent)
+                        sendDingTalk(
+                            webhook = webhook,
+                            secret = secret,
+                            content = textOnlyContent,
+                            title = title,
+                            rawSmsBody = rawSmsForExtract,
+                            richEnabled = instance.optBoolean("richCard", config.richBotCardEnabled),
+                            maskCode = maskOtp,
+                        )
                     }
-                    ForwardingChannels.FEISHU_BOT -> {
+                    ForwardingChannels.FEISHU, ForwardingChannels.FEISHU_BOT -> {
                         val webhook = instance.optString("webhook")
                         val secret = instance.optString("secret")
                         check(webhook.isNotBlank()) { "飞书群机器人 Webhook 未配置" }
-                        sendFeishu(webhook, secret, textOnlyContent)
-                    }
-                    ForwardingChannels.FEISHU -> {
-                        val webhook = instance.optString("webhook")
-                        check(webhook.isNotBlank()) { "飞书群机器人 Webhook 未配置" }
-                        sendFeishu(webhook, instance.optString("secret"), textOnlyContent)
+                        sendFeishu(
+                            webhook = webhook,
+                            secret = secret,
+                            content = textOnlyContent,
+                            title = title,
+                            rawSmsBody = rawSmsForExtract,
+                            richEnabled = instance.optBoolean("richCard", config.richBotCardEnabled),
+                            maskCode = maskOtp,
+                        )
                     }
                     ForwardingChannels.FEISHU_APP -> sendFeishuApp(
                         instance.optString("appId"),
@@ -778,8 +842,8 @@ class MultiChannelForwardWorker(
                             true,
                             level = instance.optString("level", "active"),
                             group = instance.optString("group", ""),
-                            autoCopyCode = instance.optBoolean("autoCopyCode", true),
-                            rawSmsBody = body
+                            autoCopyCode = instance.optBoolean("autoCopyCode", true) && !maskOtp,
+                            rawSmsBody = rawSmsForExtract
                         )
                     }
                     ForwardingChannels.CUSTOM_WEBHOOK -> {
@@ -855,6 +919,26 @@ class MultiChannelForwardWorker(
                     ForwardingChannels.SERVERCHAN3 -> sendServerChan3(
                         instance.optString("sendKey"), instance.optString("tags"), title, content
                     )
+                    ForwardingChannels.MQTT -> {
+                        val brokerUrl = instance.optString("brokerUrl")
+                        val topic = instance.optString("topic")
+                        check(brokerUrl.isNotBlank() && topic.isNotBlank()) { "MQTT Broker 地址或 Topic 未配置" }
+                        val mqttPayload = JSONObject()
+                            .put("title", title)
+                            .put("content", content)
+                            .put("sender", sender)
+                            .put("time", receivedAt)
+                            .toString()
+                        MqttProtocol.publishOnce(
+                            brokerUrl = brokerUrl,
+                            topic = topic,
+                            payload = mqttPayload,
+                            username = instance.optString("username"),
+                            password = instance.optString("password"),
+                            qos = instance.optInt("qos", 1),
+                            retain = instance.optBoolean("retain", false),
+                        )
+                    }
                     ForwardingChannels.QQ -> {
                         val qmsgKey = instance.optString("qmsgKey")
                         val onebotUrl = instance.optString("onebotUrl").ifBlank { instance.optString("webhook") }
@@ -978,13 +1062,43 @@ class MultiChannelForwardWorker(
                     "部分通道已提交（${successes.joinToString("、")}），为避免重复投递不自动重试；失败：${failures.joinToString("；")}"
                 } else failures.joinToString("；")
                 if (historyRecordId.isNotBlank()) history.markFailed(historyRecordId, detail)
+                val planStr = inputData.getString(KEY_GROUP_PLAN).orEmpty()
+                val hasRemainingGroupFallback = planStr.isNotBlank() && runCatching {
+                    val p = JSONObject(planStr)
+                    p.optString("mode") == GroupExecutionPolicy.UNTIL_SUCCESS &&
+                        p.optInt("index") + 1 < (p.optJSONArray("members")?.length() ?: 0)
+                }.getOrDefault(false)
+                if (successes.isEmpty() && !smsDirectAttempted && !isTest && !outcomeUnknown && !hasRemainingGroupFallback) {
+                    runCatching {
+                        NetworkFailoverSmsDirect.triggerIfEligible(
+                            context = applicationContext,
+                            workId = previousRecord?.workId.orEmpty(),
+                            currentHistoryRecordId = historyRecordId,
+                            sender = sender,
+                            rawSmsBody = body,
+                            receivedAt = receivedAt,
+                            subscriptionId = subscriptionId,
+                            threadId = threadId,
+                            originalSim = receivedSimSnapshot(),
+                            isTest = isTest,
+                        )
+                    }.onFailure { Log.w(TAG, "network failover sms check failed: ${it.javaClass.simpleName}") }
+                }
                 Log.d(TAG, "result: failed (permanent or test error, no loop retry)")
                 Result.failure()
             }
         }
     }
 
-    private fun sendDingTalk(webhook: String, secret: String, content: String) {
+    private fun sendDingTalk(
+        webhook: String,
+        secret: String,
+        content: String,
+        title: String = "",
+        rawSmsBody: String = "",
+        richEnabled: Boolean = false,
+        maskCode: Boolean = false,
+    ) {
         requireHttps(webhook)
         val timestamp = System.currentTimeMillis()
         val signedUrl = if (secret.isBlank()) {
@@ -996,20 +1110,24 @@ class MultiChannelForwardWorker(
         }
         val result = postJson(
             signedUrl,
-            JSONObject()
-                .put("msgtype", "text")
-                .put("text", JSONObject().put("content", content))
+            RichCardFormatter.buildDingTalkPayload(title, content, rawSmsBody, richEnabled, maskCode)
         )
         check(result.optInt("errcode", -1) == 0) {
             result.optString("errmsg", "钉钉接口拒绝请求")
         }
     }
 
-    private fun sendFeishu(webhook: String, secret: String, content: String) {
+    private fun sendFeishu(
+        webhook: String,
+        secret: String,
+        content: String,
+        title: String = "",
+        rawSmsBody: String = "",
+        richEnabled: Boolean = false,
+        maskCode: Boolean = false,
+    ) {
         requireHttps(webhook)
-        val payload = JSONObject()
-            .put("msg_type", "text")
-            .put("content", JSONObject().put("text", content))
+        val payload = RichCardFormatter.buildFeishuBotPayload(title, content, rawSmsBody, richEnabled, maskCode)
         if (secret.isNotBlank()) {
             val timestamp = System.currentTimeMillis() / 1000
             val stringToSign = "$timestamp\n$secret"
@@ -1061,13 +1179,18 @@ class MultiChannelForwardWorker(
         }
     }
 
-    private fun sendWeComBot(webhook: String, content: String) {
+    private fun sendWeComBot(
+        webhook: String,
+        content: String,
+        title: String = "",
+        rawSmsBody: String = "",
+        richEnabled: Boolean = false,
+        maskCode: Boolean = false,
+    ) {
         requireHttps(webhook)
         val result = postJson(
             webhook,
-            JSONObject()
-                .put("msgtype", "text")
-                .put("text", JSONObject().put("content", content))
+            RichCardFormatter.buildWeComBotPayload(title, content, rawSmsBody, richEnabled, maskCode)
         )
         check(result.optInt("errcode", -1) == 0) {
             result.optString("errmsg", "企业微信群机器人请求失败")
@@ -1162,24 +1285,22 @@ class MultiChannelForwardWorker(
         require(serverUrl.isNotBlank() && topic.isNotBlank()) { "ntfy 服务地址或 Topic 未配置" }
         val base = serverUrl.trim().trimEnd('/')
         requireHttpsOrAllowedHttp(base, base.startsWith("http://"))
-        val connection = URL("$base/${NtfyProtocol.requireTopic(topic)}").openConnection() as HttpURLConnection
-        connection.withDisconnect {
-            requestMethod = "POST"
-            connectTimeout = 10_000
-            readTimeout = 12_000
-            doOutput = true
-            setRequestProperty("Content-Type", "text/plain; charset=utf-8")
-            setRequestProperty("Title", NtfyProtocol.titleHeader(title))
-            setRequestProperty("Priority", NtfyProtocol.asciiHeaderValue(priority).ifBlank { "default" })
-            if (token.isNotBlank()) setRequestProperty("Authorization", "Bearer ${token.trim()}")
-            NtfyProtocol.tagsHeader(tags).takeIf(String::isNotBlank)?.let { setRequestProperty("Tags", it) }
-            NtfyProtocol.asciiHeaderValue(clickUrl).takeIf(String::isNotBlank)?.let { setRequestProperty("Click", it) }
-            outputStream.bufferedWriter(StandardCharsets.UTF_8).use { it.write(content) }
-            val statusCode = responseCode
-            val response = (if (statusCode in 200..299) inputStream else errorStream)
-                ?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
-            check(statusCode in 200..299) { "ntfy HTTP $statusCode: ${response.take(200)}" }
-        }
+        val ntfyHeaders = LinkedHashMap<String, String>()
+        ntfyHeaders["Title"] = NtfyProtocol.titleHeader(title)
+        ntfyHeaders["Priority"] = NtfyProtocol.asciiHeaderValue(priority).ifBlank { "default" }
+        if (token.isNotBlank()) ntfyHeaders["Authorization"] = "Bearer ${token.trim()}"
+        NtfyProtocol.tagsHeader(tags).takeIf(String::isNotBlank)?.let { ntfyHeaders["Tags"] = it }
+        NtfyProtocol.asciiHeaderValue(clickUrl).takeIf(String::isNotBlank)?.let { ntfyHeaders["Click"] = it }
+        val res = ForwardingHttpClient.executeRaw(
+            url = "$base/${NtfyProtocol.requireTopic(topic)}",
+            method = "POST",
+            bodyText = content,
+            contentType = "text/plain; charset=utf-8",
+            headers = ntfyHeaders,
+            connectTimeoutMs = 10_000,
+            readTimeoutMs = 12_000,
+        )
+        check(res.statusCode in 200..299) { "ntfy HTTP ${res.statusCode}: ${res.body.take(200)}" }
     }
 
     private fun sendServerChan3(
@@ -1225,38 +1346,14 @@ class MultiChannelForwardWorker(
         method: String,
         payload: JSONObject?,
         headers: Map<String, String> = emptyMap()
-    ): JSONObject {
-        val connection = URL(url).openConnection() as HttpURLConnection
-        return connection.withDisconnect {
-            requestMethod = method
-            connectTimeout = 10_000
-            readTimeout = 12_000
-            setRequestProperty("Accept", "application/json")
-            headers.forEach { (name, value) -> setRequestProperty(name, value) }
-            if (payload != null) {
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                outputStream.bufferedWriter(StandardCharsets.UTF_8).use { it.write(payload.toString()) }
-            }
-            val statusCode = responseCode
-            val response = (if (statusCode in 200..299) inputStream else errorStream)
-                ?.bufferedReader(StandardCharsets.UTF_8)
-                ?.use { it.readText() }
-                .orEmpty()
-            check(statusCode in 200..299) {
-                val detail = runCatching {
-                    JSONObject(response).optString("message")
-                }.getOrDefault("").ifBlank { response.take(200) }
-                "HTTP $statusCode${detail.takeIf(String::isNotBlank)?.let { ": $it" }.orEmpty()}"
-            }
-            if (response.isBlank()) {
-                JSONObject().put("_httpStatus", statusCode)
-            } else {
-                runCatching { JSONObject(response) }
-                    .getOrElse { JSONObject().put("_httpStatus", statusCode).put("raw", response) }
-            }
-        }
-    }
+    ): JSONObject = ForwardingHttpClient.requestJson(
+        url = url,
+        method = method,
+        payload = payload,
+        headers = headers,
+        connectTimeoutMs = 10_000,
+        readTimeoutMs = 12_000,
+    )
 
     private fun isNetworkAvailable(): Boolean {
         val connectivityManager = applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
@@ -1444,17 +1541,14 @@ class MultiChannelForwardWorker(
         val opened = AtomicBoolean(false)
         val sent = AtomicBoolean(false)
         val failure = AtomicReference<Throwable?>(null)
-        val client = OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(12, TimeUnit.SECONDS)
-            .build()
+        val client = ForwardingHttpClient.webSocketClient(connectTimeoutSec = 10L, readTimeoutSec = 12L)
         val request = Request.Builder().url(serverUrl).apply {
             if (token.isNotBlank()) {
                 header("Authorization", "Bearer ${token.trim()}")
                 header("X-Token", token.trim())
             }
         }.build()
-        client.newWebSocket(request, object : WebSocketListener() {
+        val ws = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 opened.set(true)
                 sent.set(webSocket.send(payload.toString()))
@@ -1468,8 +1562,7 @@ class MultiChannelForwardWorker(
             }
         })
         val completed = latch.await(12, TimeUnit.SECONDS)
-        client.dispatcher.executorService.shutdown()
-        client.connectionPool.evictAll()
+        if (!completed) ws.cancel()
         check(completed) { "WebSocket 连接超时" }
         failure.get()?.let { throw it }
         check(sent.get()) { "WebSocket 消息未能加入发送队列" }
@@ -1544,25 +1637,23 @@ class MultiChannelForwardWorker(
         val requestUrl = if (method == "GET" && rendered.isNotBlank()) {
             WebhookRequestUrl.appendQuery(renderedBaseUrl, rendered)
         } else renderedBaseUrl
-        val connection = URL(requestUrl).openConnection() as HttpURLConnection
-        connection.withDisconnect {
-            requestMethod = method
-            connectTimeout = 10_000
-            readTimeout = 12_000
-            setRequestProperty("Accept", "application/json, text/plain, */*")
-            parseCustomHeaders(headersStr).forEach { (name, value) -> setRequestProperty(name, value) }
-            if (method != "GET") {
-                doOutput = true
-                if (getRequestProperty("Content-Type").isNullOrBlank()) {
-                    setRequestProperty("Content-Type", "$contentType; charset=utf-8")
-                }
-                outputStream.bufferedWriter(StandardCharsets.UTF_8).use { it.write(rendered) }
-            }
-            val statusCode = responseCode
-            val response = (if (statusCode in 200..299) inputStream else errorStream)
-                ?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
-            successRule.requireAccepted(statusCode, response)
-        }
+        val customHeaders = LinkedHashMap<String, String>()
+        customHeaders["Accept"] = "application/json, text/plain, */*"
+        parseCustomHeaders(headersStr).forEach { (name, value) -> customHeaders[name] = value }
+        val effectiveContentType = customHeaders.entries
+            .firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }
+            ?.value
+            ?: "$contentType; charset=utf-8"
+        val res = ForwardingHttpClient.executeRaw(
+            url = requestUrl,
+            method = method,
+            bodyText = if (method != "GET") rendered else null,
+            contentType = effectiveContentType,
+            headers = customHeaders,
+            connectTimeoutMs = 10_000,
+            readTimeoutMs = 12_000,
+        )
+        successRule.requireAccepted(res.statusCode, res.body)
     }
 
     private fun parseCustomHeaders(raw: String): Map<String, String> {
@@ -1737,6 +1828,7 @@ class MultiChannelForwardWorker(
         private const val KEY_BODY_ALREADY_RENDERED = "body_already_rendered"
         private const val KEY_RAW_BODY_HASH = "raw_body_hash"
         private const val KEY_ALLOW_SIM_LABEL_PREFIX = "allow_sim_label_prefix"
+        private const val KEY_IS_NETWORK_FAILOVER = "is_network_failover"
         private const val SMTP_TIMEOUT_MS = 12_000
         /** 规则启用但无任何渠道命中时，与 null（未启用规则）区分 */
         const val RULE_BLOCK_ALL = "__BLOCK_ALL__"
@@ -1762,7 +1854,8 @@ class MultiChannelForwardWorker(
             uniqueId: String,
             targetChannel: String = "",
             allowedChannels: Set<String>? = null,
-            operationId: String? = null
+            operationId: String? = null,
+            bodyAlreadyRendered: Boolean = false,
         ) {
             Log.d(TAG, "enqueue: uniqueId=$uniqueId, targetChannel=$targetChannel, allowedChannels=$allowedChannels")
             if (targetChannel.isBlank()) {
@@ -1782,7 +1875,8 @@ class MultiChannelForwardWorker(
                         targetChannel = channel,
                         allowedChannels = setOf(channel),
                         isTest = false,
-                        operationId = operationId
+                        operationId = operationId,
+                        bodyAlreadyRendered = bodyAlreadyRendered,
                     )
                 }
                 return
@@ -1797,7 +1891,8 @@ class MultiChannelForwardWorker(
                 targetChannel = targetChannel,
                 allowedChannels = allowedChannels,
                 isTest = false,
-                operationId = operationId
+                operationId = operationId,
+                bodyAlreadyRendered = bodyAlreadyRendered,
             )
         }
 
@@ -1825,6 +1920,7 @@ class MultiChannelForwardWorker(
             retryOf: ForwardingHistoryRecord? = null,
             rawBody: String = "",
             rawBodyHashOverride: String = "",
+            isNetworkFailover: Boolean = false,
         ) {
             val stableSmsDirectSource = originalSmsDirectSource.ifBlank {
                 SmsDirectBillingPolicy.workerSource(uniqueId, receivedAt, uniqueId)
@@ -2016,6 +2112,7 @@ class MultiChannelForwardWorker(
                     KEY_ACTION_ID to actionId,
                     KEY_BODY_ALREADY_RENDERED to bodyAlreadyRendered,
                     KEY_ALLOW_SIM_LABEL_PREFIX to allowSimLabelPrefix,
+                    KEY_IS_NETWORK_FAILOVER to isNetworkFailover,
                     KEY_THREAD_ID to threadId,
                     KEY_GROUP_PLAN to groupPlan,
                 )

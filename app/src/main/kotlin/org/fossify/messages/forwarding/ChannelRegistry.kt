@@ -137,6 +137,13 @@ object ChannelRegistry {
             category = ChannelCategory.CLOUD
         ),
         ChannelDefinition(
+            id = ForwardingChannels.MQTT,
+            name = "MQTT 物联网总线",
+            description = "轻量级 MQTT 3.1.1 协议，直连 HomeAssistant / EMQX / 自建 Broker",
+            iconEmoji = "📡",
+            category = ChannelCategory.CLOUD
+        ),
+        ChannelDefinition(
             id = ForwardingChannels.GOTIFY,
             name = "Gotify 自建推送",
             description = "开源私有化推送服务器，完全本地自主可控",

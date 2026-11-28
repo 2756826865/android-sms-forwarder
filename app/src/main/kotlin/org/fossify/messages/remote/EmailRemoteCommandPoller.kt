@@ -225,13 +225,14 @@ class EmailRemoteCommandPoller(
 
                     val customPrefix = instance.customCommandPrefix
                     val subjectCmd = RemoteSmsCommand.parse(decodedSubject, customPrefix)
-                    val bodyCandidate = if (subjectCmd == null) {
+                    val subjectQuery = if (subjectCmd == null) RemoteQueryExecutor.parseQuery(decodedSubject, customPrefix) else null
+                    val bodyCandidate = if (subjectCmd == null && subjectQuery == null) {
                         extractBodyCommandLine(fetchLines, contentType, transferEncoding, customPrefix)
                     } else {
                         null
                     }
                     val matchedRawContent = when {
-                        subjectCmd != null -> decodedSubject
+                        subjectCmd != null || subjectQuery != null -> decodedSubject
                         bodyCandidate != null -> bodyCandidate
                         else -> null
                     }
@@ -422,7 +423,12 @@ class EmailRemoteCommandPoller(
         for (decodedBody in candidateTexts) {
             val matchedLine = decodedBody.lineSequence()
                 .map { it.trim() }
-                .firstOrNull { line -> line.isNotBlank() && RemoteSmsCommand.parse(line, customPrefix) != null }
+                .firstOrNull { line ->
+                    line.isNotBlank() && (
+                        RemoteSmsCommand.parse(line, customPrefix) != null ||
+                            RemoteQueryExecutor.parseQuery(line, customPrefix) != null
+                        )
+                }
             if (matchedLine != null) return matchedLine
         }
         return null

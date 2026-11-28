@@ -242,6 +242,7 @@ data class RemoteSmsCommand(
             val prefixes = buildList {
                 if (customPrefix.isNotBlank()) add(customPrefix.trim())
                 addAll(DEFAULT_PREFIXES)
+                addAll(RemoteQueryExecutor.QUERY_PREFIXES)
             }
             if (prefixes.any { trimmed.startsWith(it) }) return trimmed
 
@@ -351,7 +352,8 @@ object RemoteSmsCommandProcessor {
         val matchingSources = smsSources
             .mapNotNull { source ->
                 val prefix = source.customCommandPrefix.ifBlank { config.customPrefix }
-                RemoteSmsCommand.parse(body, prefix)?.let { source to prefix }
+                val matched = RemoteSmsCommand.parse(body, prefix) != null || RemoteQueryExecutor.parseQuery(body) != null
+                if (matched) source to prefix else null
             }
             .sortedByDescending { (_, prefix) -> prefix.length }
         val selectedSource = matchingSources.firstOrNull { (source, _) ->
@@ -360,7 +362,7 @@ object RemoteSmsCommandProcessor {
             ?: matchingSources.firstOrNull()?.first
 
         val legacyPrefix = config.customPrefix
-        val legacySyntaxMatched = RemoteSmsCommand.parse(body, legacyPrefix) != null
+        val legacySyntaxMatched = RemoteSmsCommand.parse(body, legacyPrefix) != null || RemoteQueryExecutor.parseQuery(body) != null
         // 非指令内容立即放行走普通短信转发；存在实例时只采用实例自己的前缀。
         if (selectedSource == null && (smsSources.isNotEmpty() || !legacySyntaxMatched)) return false
         if (!allowExecution) {

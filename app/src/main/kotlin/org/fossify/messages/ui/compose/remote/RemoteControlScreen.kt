@@ -117,6 +117,8 @@ fun RemoteControlScreen(
     var editingSource by remember { mutableStateOf<RemoteSourceInstance?>(null) }
     var sourcePendingDelete by remember { mutableStateOf<RemoteSourceInstance?>(null) }
     var showReceiptDialog by remember { mutableStateOf(false) }
+    var showHttpApiDialog by remember { mutableStateOf(false) }
+    var showKeepNumberDialog by remember { mutableStateOf(false) }
 
     val bgColor = androidx.compose.material3.MaterialTheme.colorScheme.background
     val cardColor = androidx.compose.material3.MaterialTheme.colorScheme.surface
@@ -183,6 +185,46 @@ fun RemoteControlScreen(
                     cardColor = cardColor,
                     outlineColor = outlineColor
                 )
+            }
+
+            item(key = "remote_advanced_hub") {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    color = cardColor,
+                    border = BorderStroke(1.dp, outlineColor)
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "💡 全渠道支持只读查询指令：发送 `/状态`、`/查短信 5 验证码`、`/查来电 5` 可随时远程查验备用机电量、信号、收件箱与最近来电。",
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp,
+                            color = TextSecondary
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            OutlinedButton(
+                                onClick = { showHttpApiDialog = true },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                            ) {
+                                val apiOn = org.fossify.messages.remote.LocalHttpApiServer.isRunning()
+                                Text(if (apiOn) "🌐 局域网 API (运行中)" else "🌐 局域网 HTTP API", fontSize = 12.sp)
+                            }
+                            OutlinedButton(
+                                onClick = { showKeepNumberDialog = true },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                            ) {
+                                val keepCount = remember(showKeepNumberDialog) {
+                                    org.fossify.messages.messaging.KeepNumberScheduler.getRules(context).count { it.enabled }
+                                }
+                                Text(if (keepCount > 0) "📅 自动保号 ($keepCount)" else "📅 周期自动保号", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
             }
 
             // 3. 远程来源列表头部与添加来源
@@ -304,6 +346,20 @@ fun RemoteControlScreen(
             context = context,
             channelInstances = channelInstances,
             onDismiss = { showReceiptDialog = false }
+        )
+    }
+
+    if (showHttpApiDialog) {
+        LocalHttpApiSettingsDialog(
+            context = context,
+            onDismiss = { showHttpApiDialog = false }
+        )
+    }
+
+    if (showKeepNumberDialog) {
+        KeepNumberScheduleDialog(
+            context = context,
+            onDismiss = { showKeepNumberDialog = false }
         )
     }
 }
@@ -642,8 +698,8 @@ private fun RemoteSourceTypePickerDialog(
                 )
                 RemoteSourceTypeSection(
                     title = "专业接入",
-                    subtitle = "适合已有自建服务的用户",
-                    types = listOf(RemoteSourceType.WEBSOCKET),
+                    subtitle = "适合已有自建服务或智能家居总线的用户",
+                    types = listOf(RemoteSourceType.WEBSOCKET, RemoteSourceType.MQTT),
                     isDark = isDark,
                     onSelect = onSelect
                 )
@@ -710,6 +766,7 @@ private fun RemoteSourceTypeSection(
                                 RemoteSourceType.FEISHU -> "飞书企业自建应用 WebSocket 长连接"
                                 RemoteSourceType.WECOM -> "企业微信智能机器人 WebSocket 长连接"
                                 RemoteSourceType.WEBSOCKET -> "连接您的自建 WebSocket 服务端"
+                                RemoteSourceType.MQTT -> "订阅 MQTT 3.1.1 主题接收指令并回执 (HomeAssistant/EMQX)"
                                 RemoteSourceType.EMAIL -> "通过 IMAP 轮询接收指令"
                                 RemoteSourceType.SMS -> "从白名单号码接收应急短信指令"
                                 RemoteSourceType.TELEGRAM -> "Telegram Bot 长轮询"
@@ -986,7 +1043,8 @@ private fun RemoteSourceEditDialog(
                 RemoteSourceType.FEISHU -> initialSource.optString("appId")
                 RemoteSourceType.WECOM -> initialSource.optString("botId")
                     .ifBlank { initialSource.optString("corpId") }
-                else -> ""
+                RemoteSourceType.MQTT -> initialSource.optString("brokerUrl")
+                else -> if (initialType == RemoteSourceType.MQTT) "tcp://192.168.1.10:1883" else ""
             }
         )
     }
@@ -998,7 +1056,8 @@ private fun RemoteSourceEditDialog(
                 RemoteSourceType.DINGTALK -> initialSource.optString("clientSecret")
                 RemoteSourceType.FEISHU -> initialSource.optString("appSecret")
                 RemoteSourceType.WECOM -> initialSource.optString("secret")
-                else -> ""
+                RemoteSourceType.MQTT -> initialSource.optString("commandTopic")
+                else -> if (initialType == RemoteSourceType.MQTT) "sms/command" else ""
             }
         )
     }
@@ -1009,10 +1068,13 @@ private fun RemoteSourceEditDialog(
                 RemoteSourceType.TELEGRAM -> initialSource.optString("chatId")
                 RemoteSourceType.WECOM -> initialSource.optString("chatId")
                     .ifBlank { initialSource.optString("agentId") }
-                else -> ""
+                RemoteSourceType.MQTT -> initialSource.optString("replyTopic")
+                else -> if (initialType == RemoteSourceType.MQTT) "sms/reply" else ""
             }
         )
     }
+    var mqttUsername by remember { mutableStateOf(initialSource?.optString("username").orEmpty()) }
+    var mqttPassword by remember { mutableStateOf(initialSource?.optString("password").orEmpty()) }
     var emailPortText by remember { mutableStateOf(initialSource?.optInt("port", 993)?.toString() ?: "993") }
     var emailSsl by remember {
         mutableStateOf(
@@ -1040,6 +1102,7 @@ private fun RemoteSourceEditDialog(
         RemoteSourceType.DINGTALK, RemoteSourceType.FEISHU, RemoteSourceType.WECOM -> param1.isNotBlank() && param2.isNotBlank()
         RemoteSourceType.EMAIL -> param1.isNotBlank() && param2.isNotBlank() && param3.isNotBlank()
         RemoteSourceType.WEBSOCKET -> param1.isNotBlank()
+        RemoteSourceType.MQTT -> param1.isNotBlank() && param2.isNotBlank()
     }
 
     val scrollState = rememberScrollState()
@@ -1404,6 +1467,53 @@ private fun RemoteSourceEditDialog(
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
+                    RemoteSourceType.MQTT -> {
+                        RemoteConnectionGuide(
+                            title = "MQTT 双向指令订阅配置",
+                            steps = "1. 填写 MQTT 3.1.1 Broker 地址（局域网 tcp://IP:1883 或公网加密 ssl://域名:8883）。\n" +
+                                "2. 订阅指令 Topic（如 sms/command），向该 Topic 发布纯文本 `/发信 10086 测试` 或 `/状态`、`/查短信 5`，或 JSON `{\"sender\":\"admin\",\"content\":\"/状态\"}`。\n" +
+                                "3. 填写回执 Topic（如 sms/reply）后，查询结果与发信回执将原路发布至该主题。"
+                        )
+                        OutlinedTextField(
+                            value = param1,
+                            onValueChange = { param1 = it },
+                            label = { Text("MQTT Broker 地址") },
+                            placeholder = { Text("tcp://192.168.1.10:1883 或 ssl://broker:8883") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = param2,
+                            onValueChange = { param2 = it },
+                            label = { Text("订阅指令 Topic (必填)") },
+                            placeholder = { Text("例如 sms/command") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = param3,
+                            onValueChange = { param3 = it },
+                            label = { Text("回执发布 Topic (选填)") },
+                            placeholder = { Text("例如 sms/reply") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = mqttUsername,
+                            onValueChange = { mqttUsername = it },
+                            label = { Text("MQTT 账号 Username (选填)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = mqttPassword,
+                            onValueChange = { mqttPassword = it },
+                            label = { Text("MQTT 密码 Password (选填)") },
+                            visualTransformation = secretVisual,
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                 }
 
                 // 5. 安全与授权白名单
@@ -1571,6 +1681,13 @@ private fun RemoteSourceEditDialog(
                                 put("url", param1.trim())
                                 put("token", param2.trim())
                             }
+                            RemoteSourceType.MQTT -> {
+                                put("brokerUrl", param1.trim())
+                                put("commandTopic", param2.trim())
+                                put("replyTopic", param3.trim())
+                                put("username", mqttUsername.trim())
+                                put("password", mqttPassword)
+                            }
                         }
                     }
 
@@ -1582,6 +1699,7 @@ private fun RemoteSourceEditDialog(
                         RemoteSourceType.WECOM -> param1.isNotBlank() && param2.isNotBlank()
                         RemoteSourceType.EMAIL -> param1.isNotBlank() && param2.isNotBlank() && param3.isNotBlank()
                         RemoteSourceType.WEBSOCKET -> param1.isNotBlank()
+                        RemoteSourceType.MQTT -> param1.isNotBlank() && param2.isNotBlank()
                     }
 
                     // 拒绝虚假就绪：网络来源若有效则标记为 CONNECTING 等待后台服务握手，SMS 在权限满足时标为 READY
@@ -1632,6 +1750,206 @@ private fun RemoteSourceEditDialog(
             TextButton(onClick = onDismiss) {
                 Text("取消")
             }
+        }
+    )
+}
+
+@Composable
+private fun LocalHttpApiSettingsDialog(
+    context: android.content.Context,
+    onDismiss: () -> Unit
+) {
+    val cfg = remember { org.fossify.messages.forwarding.MultiForwardConfig(context) }
+    var enabled by remember { mutableStateOf(cfg.localHttpApiEnabled) }
+    var portText by remember { mutableStateOf(cfg.localHttpApiPort.toString()) }
+    var tokenText by remember { mutableStateOf(cfg.localHttpApiToken()) }
+    var showToken by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        modifier = Modifier.navigationBarsPadding(),
+        onDismissRequest = onDismiss,
+        title = { Text("🌐 内置局域网 / Tailscale HTTP API", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "仅允许本机、局域网私网 IP (192.168/10/172.16) 与 Tailscale (100.64.0.0/10) 访问，公网直连在套接字层直接拒绝。所有请求必须携带 Header: Authorization: Bearer <Token>。",
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                    color = TextSecondary
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("启用本地 HTTP API 服务", fontWeight = FontWeight.SemiBold)
+                    Switch(checked = enabled, onCheckedChange = { enabled = it })
+                }
+                OutlinedTextField(
+                    value = portText,
+                    onValueChange = { portText = it.filter(Char::isDigit).take(5) },
+                    label = { Text("监听端口 (1024~65535)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = tokenText,
+                    onValueChange = { tokenText = it.trim() },
+                    label = { Text("Bearer 鉴权密钥 (至少 8 位)") },
+                    visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = { showToken = !showToken }) {
+                        Text(if (showToken) "隐藏密钥" else "显示密钥", fontSize = 11.5.sp)
+                    }
+                    TextButton(onClick = {
+                        tokenText = java.util.UUID.randomUUID().toString().replace("-", "").take(24)
+                        showToken = true
+                    }) {
+                        Text("随机生成密钥", fontSize = 11.5.sp)
+                    }
+                }
+                Text(
+                    "接口列表：\n• GET /api/status — 电量、充电、双卡信号与暂停状态\n• GET /api/sms?limit=10&q=验证码 — 查询收件箱与提取码\n• POST /api/sms/send — JSON {\"to\":\"10086\",\"content\":\"101\",\"simSlot\":1}",
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    color = TextSecondary
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val port = (portText.toIntOrNull() ?: 8787).coerceIn(1024, 65535)
+                    if (enabled && tokenText.trim().length < 8) {
+                        Toast.makeText(context, "开启 HTTP API 必须设置至少 8 位 Bearer Token", Toast.LENGTH_SHORT).show()
+                        return@Button
+                    }
+                    cfg.localHttpApiPort = port
+                    cfg.saveLocalHttpApiToken(tokenText.trim())
+                    cfg.localHttpApiEnabled = enabled
+                    if (enabled) {
+                        org.fossify.messages.services.SmsKeepAliveService.ensureStarted(context.applicationContext)
+                    }
+                    org.fossify.messages.remote.LocalHttpApiServer.syncWithConfig(context.applicationContext)
+                    Toast.makeText(context, if (enabled) "HTTP API 已启动 (端口 $port)" else "HTTP API 已关闭", Toast.LENGTH_SHORT).show()
+                    onDismiss()
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = BrandGreen)
+            ) { Text("保存") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+    )
+}
+
+@Composable
+private fun KeepNumberScheduleDialog(
+    context: android.content.Context,
+    onDismiss: () -> Unit
+) {
+    var rules by remember { mutableStateOf(org.fossify.messages.messaging.KeepNumberScheduler.getRules(context)) }
+    var taskName by remember { mutableStateOf("保号定时短信") }
+    var targetNumber by remember { mutableStateOf("") }
+    var content by remember { mutableStateOf("CXLL") }
+    var simSlot by remember { mutableStateOf(0) }
+    var intervalDays by remember { mutableStateOf(30) }
+    val dateFmt = remember { SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()) }
+
+    AlertDialog(
+        modifier = Modifier.navigationBarsPadding(),
+        onDismissRequest = onDismiss,
+        title = { Text("📅 周期循环自动保号定时发信", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "专为境外卡（ClubSIM / Ultra Mobile / giffgaff）及 8 元保号副卡设计：按设定天数自动循环发信保号，发信前原子推进下次计划时间绝不双发，并自动推送回执。",
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                    color = TextSecondary
+                )
+                if (rules.isNotEmpty()) {
+                    rules.forEach { rule ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 6.dp)) {
+                                    Text("${rule.name} · SIM${rule.simSlotIndex + 1} → ${rule.targetNumber}", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        "每 ${rule.intervalDays} 天 · 内容「${rule.content}」· 下次：${dateFmt.format(Date(rule.nextDueAtMs))}",
+                                        fontSize = 11.sp,
+                                        color = TextSecondary
+                                    )
+                                }
+                                Switch(
+                                    checked = rule.enabled,
+                                    onCheckedChange = { checked ->
+                                        val updated = rules.map { if (it.id == rule.id) it.copy(enabled = checked) else it }
+                                        rules = updated
+                                        org.fossify.messages.messaging.KeepNumberScheduler.saveRules(context, updated)
+                                    }
+                                )
+                                TextButton(onClick = {
+                                    val updated = rules.filterNot { it.id == rule.id }
+                                    rules = updated
+                                    org.fossify.messages.messaging.KeepNumberScheduler.saveRules(context, updated)
+                                }) {
+                                    Text("删除", color = GatewayRed, fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+                Text("新增循环保号任务", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                OutlinedTextField(value = taskName, onValueChange = { taskName = it }, label = { Text("任务备注名称") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = targetNumber, onValueChange = { targetNumber = it.trim() }, label = { Text("目标号码 (如 10086)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = content, onValueChange = { content = it }, label = { Text("发送短信内容") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(0 to "固定 SIM 1", 1 to "固定 SIM 2").forEach { (slot, label) ->
+                        FilterChip(selected = simSlot == slot, onClick = { simSlot = slot }, label = { Text(label, fontSize = 11.5.sp) })
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(30, 60, 90, 180).forEach { days ->
+                        FilterChip(selected = intervalDays == days, onClick = { intervalDays = days }, label = { Text("每${days}天", fontSize = 11.sp) })
+                    }
+                }
+                Button(
+                    onClick = {
+                        if (targetNumber.isBlank() || content.isBlank()) {
+                            Toast.makeText(context, "请填写目标号码与短信内容", Toast.LENGTH_SHORT).show()
+                            return@Button
+                        }
+                        val newRule = org.fossify.messages.messaging.KeepNumberRule(
+                            name = taskName.ifBlank { "保号任务" },
+                            targetNumber = targetNumber.trim(),
+                            content = content.trim(),
+                            simSlotIndex = simSlot,
+                            intervalDays = intervalDays,
+                            enabled = true,
+                            nextDueAtMs = System.currentTimeMillis() + java.util.concurrent.TimeUnit.DAYS.toMillis(intervalDays.toLong())
+                        )
+                        val updated = rules + newRule
+                        rules = updated
+                        org.fossify.messages.messaging.KeepNumberScheduler.saveRules(context, updated)
+                        targetNumber = ""
+                        Toast.makeText(context, "已添加自动保号计划", Toast.LENGTH_SHORT).show()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = BrandGreen)
+                ) { Text("+ 添加保号计划") }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onDismiss) { Text("完成") }
         }
     )
 }

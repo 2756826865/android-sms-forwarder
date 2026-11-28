@@ -48,6 +48,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.fossify.messages.R
+import kotlinx.coroutines.launch
+import org.fossify.messages.extensions.messagesDB
 import org.fossify.messages.forwarding.repository.ChannelRepository
 import org.fossify.messages.forwarding.repository.RuleRepository
 import org.fossify.messages.ui.compose.rules.components.RuleCard
@@ -93,6 +95,8 @@ fun RuleManagementScreen(
     }
     val lastDecision = remember(rules, isRulesEnabled, resumeTick) { repository.getLastDecision() }
     var ruleToDelete by remember { mutableStateOf<String?>(null) }
+    var batchReplayResults by remember { mutableStateOf<List<String>?>(null) }
+    val replayScope = androidx.compose.runtime.rememberCoroutineScope()
 
     val isDark = org.fossify.messages.ui.compose.theme.LocalGatewayDark.current
     val pageBg = androidx.compose.material3.MaterialTheme.colorScheme.background
@@ -197,6 +201,68 @@ fun RuleManagementScreen(
                             label = { Text(label, fontSize = 11.sp) }
                         )
                     }
+                }
+                if (rules.isNotEmpty()) {
+                    androidx.compose.material3.OutlinedButton(
+                        onClick = {
+                            replayScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                val recentMsgs = runCatching {
+                                    val recycledIds = context.messagesDB.getAllRecycleBinMessages().mapTo(HashSet()) { it.id }
+                                    context.messagesDB.getMessagesWithText("%", limit = 60)
+                                        .filter { !it.isScheduled && it.id !in recycledIds }
+                                        .sortedByDescending { it.date }
+                                        .take(20)
+                                }.getOrDefault(emptyList())
+                                val engine = org.fossify.messages.forwarding.ForwardingRuleEngine(rules)
+                                val candidates = org.fossify.messages.forwarding.ForwardingChannels.allRuleChannels.toSet()
+                                val instanceNameMap = availableInstances.associate { it.id to it.name }
+                                val lines = if (recentMsgs.isEmpty()) {
+                                    listOf("本机收件箱暂无短信可供仿真试跑。")
+                                } else {
+                                    recentMsgs.mapIndexed { idx, m ->
+                                        val sender = m.senderPhoneNumber.ifBlank { m.senderName.ifBlank { "未知" } }
+                                        val dec = engine.evaluate(
+                                            sender = sender,
+                                            body = m.body,
+                                            subscriptionId = m.subscriptionId,
+                                            channelCandidates = candidates,
+                                        )
+                                        val targetDesc = if (dec.targets.isEmpty()) {
+                                            "🚫 未命中 (${dec.reason})"
+                                        } else {
+                                            val dests = dec.targets.joinToString("、") { t ->
+                                                instanceNameMap[t.instanceId] ?: org.fossify.messages.forwarding.ForwardingChannels.displayName(t.channelType)
+                                            }
+                                            "✅ 命中 [${dec.matchedRules.joinToString("+") { it.name }}] ➔ $dests"
+                                        }
+                                        "${idx + 1}. [$sender] ${m.body.replace('\n', ' ').take(38)}\n   $targetDesc"
+                                    }
+                                }
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                    batchReplayResults = lines
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("🧪 拿本机最近 20 条真实短信一键试跑仿真", fontSize = 12.sp)
+                    }
+                }
+                if (batchReplayResults != null) {
+                    AlertDialog(
+                        onDismissRequest = { batchReplayResults = null },
+                        title = { Text("最近 20 条真实短信仿真结果") },
+                        text = {
+                            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(batchReplayResults.orEmpty()) { line ->
+                                    Text(line, fontSize = 12.sp, lineHeight = 17.sp)
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { batchReplayResults = null }) { Text("关闭") }
+                        }
+                    )
                 }
                 if (lastDecision.isNotBlank()) {
                     Text(

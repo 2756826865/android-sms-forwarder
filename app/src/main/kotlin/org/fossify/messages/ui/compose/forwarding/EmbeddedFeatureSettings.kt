@@ -110,6 +110,7 @@ fun AutoReplyEmbeddedScreen() {
     var enabled by remember { mutableStateOf(cfg.enabled) }
     var dailyLimit by remember { mutableStateOf(cfg.dailyLimit) }
     var rules by remember { mutableStateOf(cfg.rules) }
+    var auditHistory by remember { mutableStateOf(org.fossify.messages.autoreply.AutoReplyHistoryStore.list(context)) }
     var editing by remember { mutableStateOf<AutoReplyRule?>(null) }
     var adding by remember { mutableStateOf(false) }
     val dark = org.fossify.messages.ui.compose.theme.LocalGatewayDark.current
@@ -155,6 +156,46 @@ fun AutoReplyEmbeddedScreen() {
                     TextButton(onClick = {
                         rules = rules.filterNot { it.id == rule.id }; cfg.rules = rules
                     }) { Text("删除", color = GatewayRed) }
+                }
+            }
+        }
+        item {
+            FeatureCard {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("自动回复审计记录 (${auditHistory.size})", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    Row {
+                        TextButton(onClick = { auditHistory = org.fossify.messages.autoreply.AutoReplyHistoryStore.list(context) }) { Text("刷新") }
+                        if (auditHistory.isNotEmpty()) {
+                            TextButton(onClick = {
+                                org.fossify.messages.autoreply.AutoReplyHistoryStore.clear(context)
+                                auditHistory = emptyList()
+                            }) { Text("清空", color = GatewayRed) }
+                        }
+                    }
+                }
+                if (auditHistory.isEmpty()) {
+                    Text("暂无自动回复触发与拦截记录", fontSize = 12.sp, color = TextSecondary)
+                } else {
+                    val fmt = remember { java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.getDefault()) }
+                    auditHistory.take(15).forEach { rec ->
+                        Surface(
+                            shape = androidx.compose.foundation.shape.RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    "${fmt.format(java.util.Date(rec.timestamp))} · [${rec.status}] ${rec.ruleName}",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text("目标：${rec.targetNumber} · 内容：${rec.replyPreview}", fontSize = 11.sp, color = TextSecondary)
+                                if (rec.detail.isNotBlank()) {
+                                    Text(rec.detail, fontSize = 10.5.sp, color = TextSecondary)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -241,6 +282,7 @@ fun MissedCallEmbeddedScreen() {
     val allInstances by channelRepository.instancesFlow.collectAsState()
     val realInstances = allInstances.filterNot { it.id.startsWith("catalog:") || it.channelType == ForwardingChannels.CHANNEL_GROUP }
     var enabled by remember { mutableStateOf(cfg.enabled) }
+    var notifyOnRinging by remember { mutableStateOf(cfg.notifyOnRinging) }
     var missedOnly by remember { mutableStateOf(cfg.missedCallOnly) }
     var answered by remember { mutableStateOf(cfg.forwardAnsweredCall) }
     var customTemplate by remember { mutableStateOf(cfg.customTemplate) }
@@ -313,6 +355,10 @@ fun MissedCallEmbeddedScreen() {
                 Text(if (accessCheckRunning) "正在检测…" else "检测权限与通话记录访问")
             }
             accessResult?.let { Text(it.summary(), fontSize = 12.sp, color = TextSecondary) }
+            SettingSwitch("来电响铃立即推送", "电话响铃第 1 秒立即推送，不等挂断（单通电话不重复推）", notifyOnRinging) {
+                notifyOnRinging = it
+                cfg.notifyOnRinging = it
+            }
             SettingSwitch("仅未接来电", "忽略已接听和主动拒接的来电", missedOnly) { missedOnly = it; cfg.missedCallOnly = it }
             SettingSwitch("已接来电也提醒", "接听后的通话记录也发送提醒", answered) { answered = it; cfg.forwardAnsweredCall = it }
             OutlinedTextField(
@@ -483,7 +529,16 @@ fun LowBatteryEmbeddedScreen() {
     val allInstances by channelRepository.instancesFlow.collectAsState()
     val realInstances = allInstances.filterNot { it.id.startsWith("catalog:") || it.channelType == ForwardingChannels.CHANNEL_GROUP }
     var enabled by remember { mutableStateOf(cfg.enableLowBatteryReminder) }
+    var enablePowerDisconnect by remember { mutableStateOf(cfg.enablePowerDisconnectReminder) }
+    var enableSimHealth by remember { mutableStateOf(cfg.enableSimHealthAlert) }
     var threshold by remember { mutableStateOf(cfg.lowBatteryThreshold) }
+    val phonePermLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            org.fossify.messages.helpers.HardwareAlertManager.resetKnownSimBaselineToCurrent(context.applicationContext)
+        }
+    }
     var deviceName by remember { mutableStateOf(cfg.lowBatteryDeviceName) }
     var selectedIds by remember { mutableStateOf(cfg.lowBatteryChannelInstanceIds) }
     var hasSelection by remember { mutableStateOf(cfg.hasLowBatteryInstanceSelection) }
@@ -511,6 +566,31 @@ fun LowBatteryEmbeddedScreen() {
             Slider(value = threshold.toFloat(), onValueChange = { threshold = it.toInt() }, onValueChangeFinished = {
                 cfg.lowBatteryThreshold = threshold; cfg.lowBatteryLastNotifiedLevel = -1
             }, valueRange = 5f..50f, steps = 44)
+            SettingSwitch("外接电源断开告警", "拔掉充电器满 3 分钟告警，恢复供电同步发送恢复通知", enablePowerDisconnect) { checked ->
+                enablePowerDisconnect = checked
+                cfg.enablePowerDisconnectReminder = checked
+                LowBatteryCheckWorker.sync(context.applicationContext)
+                if (checked) {
+                    org.fossify.messages.services.SmsKeepAliveService.ensureStarted(context.applicationContext)
+                }
+            }
+            SettingSwitch("SIM 卡掉卡 / 无服务告警", "在位 SIM 卡掉卡或持续无服务满 5 分钟告警（自动忽略空卡槽与飞行模式）", enableSimHealth) { checked ->
+                enableSimHealth = checked
+                cfg.enableSimHealthAlert = checked
+                if (checked) {
+                    if (androidx.core.content.ContextCompat.checkSelfPermission(
+                            context,
+                            android.Manifest.permission.READ_PHONE_STATE
+                        ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                    ) {
+                        phonePermLauncher.launch(android.Manifest.permission.READ_PHONE_STATE)
+                    } else {
+                        org.fossify.messages.helpers.HardwareAlertManager.resetKnownSimBaselineToCurrent(context.applicationContext)
+                    }
+                    org.fossify.messages.services.SmsKeepAliveService.ensureStarted(context.applicationContext)
+                }
+                LowBatteryCheckWorker.sync(context.applicationContext)
+            }
         } }
         item { FeatureCard {
             OutlinedTextField(
@@ -1073,6 +1153,8 @@ fun NotificationForwardEmbeddedScreen() {
     var choosingPackages by remember { mutableStateOf(false) }
     var customPackageInput by remember { mutableStateOf("") }
     var customTemplate by remember { mutableStateOf(cfg.customTemplate) }
+    var appRoutes by remember { mutableStateOf(cfg.appRoutes) }
+    var addingAppRoute by remember { mutableStateOf(false) }
 
     val dark = org.fossify.messages.ui.compose.theme.LocalGatewayDark.current
 
@@ -1228,6 +1310,62 @@ fun NotificationForwardEmbeddedScreen() {
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("选择通道实例 (${selectedIds.size})")
+                }
+            }
+        }
+
+        // 按应用独立路由规则卡片
+        item {
+            FeatureCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text("🔀 按应用独立路由规则（可选）", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            "为特定 App 单独配置关键词过滤与专属通道实例（如：微信收款→财务群，监控 App→运维飞书）；未配置独立路由的应用走上方全局通道。",
+                            fontSize = 12.sp,
+                            color = if (dark) Color(0xFF9CA3AF) else TextSecondary
+                        )
+                    }
+                    OutlinedButton(onClick = { addingAppRoute = true }) {
+                        Text("+ 添加")
+                    }
+                }
+                if (appRoutes.isNotEmpty()) {
+                    appRoutes.forEach { route ->
+                        val appLabel = PRESET_NOTIFICATION_APPS.firstOrNull { it.first == route.packageName }?.second ?: route.packageName
+                        val chNames = realInstances.filter { it.id in route.channelInstanceIds }.joinToString("、") { it.name }.ifBlank { "沿用全局通道" }
+                        Surface(
+                            shape = androidx.compose.foundation.shape.RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 6.dp)) {
+                                    Text("$appLabel (${route.packageName})", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        "关键词：${route.includeKeyword.ifBlank { "全部通知" }} · 通道：$chNames",
+                                        fontSize = 11.sp,
+                                        color = TextSecondary
+                                    )
+                                }
+                                TextButton(onClick = {
+                                    val updated = appRoutes.filterNot { it.packageName == route.packageName }
+                                    appRoutes = updated
+                                    cfg.appRoutes = updated
+                                }) {
+                                    Text("移除", color = GatewayRed, fontSize = 11.5.sp)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1524,6 +1662,94 @@ fun NotificationForwardEmbeddedScreen() {
             },
             dismissButton = {
                 TextButton(onClick = { choosingPackages = false }) { Text("取消") }
+            }
+        )
+    }
+
+    if (addingAppRoute) {
+        var routePkg by remember { mutableStateOf("com.tencent.mm") }
+        var routeKeyword by remember { mutableStateOf("") }
+        var routeChannelIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+        AlertDialog(
+            modifier = Modifier.navigationBarsPadding(),
+            onDismissRequest = { addingAppRoute = false },
+            title = { Text("添加按应用独立路由") },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = routePkg,
+                        onValueChange = { routePkg = it.trim() },
+                        label = { Text("应用包名（如 com.tencent.mm）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(
+                            "com.tencent.mm" to "微信",
+                            "com.eg.android.AlipayGphone" to "支付宝",
+                            "com.unionpay" to "云闪付",
+                            "com.alibaba.android.rimet" to "钉钉"
+                        ).forEach { (pkg, label) ->
+                            OutlinedButton(
+                                onClick = { routePkg = pkg },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) { Text(label, fontSize = 11.sp) }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = routeKeyword,
+                        onValueChange = { routeKeyword = it },
+                        label = { Text("包含关键词过滤（留空转发该应用全部通知）") },
+                        placeholder = { Text("例如：收款到账,支付成功（逗号分隔 OR）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text("选择专属转发通道（不勾选则沿用全局通道）：", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    realInstances.forEach { inst ->
+                        val checked = inst.id in routeChannelIds
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { routeChannelIds = if (checked) routeChannelIds - inst.id else routeChannelIds + inst.id }
+                                .padding(vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = { isChecked ->
+                                    routeChannelIds = if (isChecked) routeChannelIds + inst.id else routeChannelIds - inst.id
+                                }
+                            )
+                            Text(inst.name, fontSize = 12.5.sp)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val pkg = routePkg.trim()
+                        if (pkg.isNotBlank()) {
+                            val newRoute = org.fossify.messages.forwarding.AppNotificationRoute(
+                                packageName = pkg,
+                                includeKeyword = routeKeyword.trim(),
+                                channelInstanceIds = routeChannelIds
+                            )
+                            val updated = appRoutes.filterNot { it.packageName == pkg } + newRoute
+                            appRoutes = updated
+                            cfg.appRoutes = updated
+                            if (pkg !in targetPackages) {
+                                targetPackages = targetPackages + pkg
+                                cfg.targetPackageNames = targetPackages
+                            }
+                            addingAppRoute = false
+                        }
+                    },
+                    enabled = routePkg.isNotBlank()
+                ) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { addingAppRoute = false }) { Text("取消") }
             }
         )
     }

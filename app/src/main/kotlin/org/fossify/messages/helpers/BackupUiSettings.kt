@@ -22,6 +22,9 @@ internal object BackupUiSettings {
             .put("showLetterAvatars", config.showLetterAvatars)
             .put("useRecycleBin", config.useRecycleBin)
             .put("enableLowBatteryReminder", config.enableLowBatteryReminder)
+            .put("enablePowerDisconnectReminder", config.enablePowerDisconnectReminder)
+            .put("enableSimHealthAlert", config.enableSimHealthAlert)
+            .put("autoCleanExpiredOtpDays", config.autoCleanExpiredOtpDays)
             .put("shadowOperationTrackingEnabled", config.shadowOperationTrackingEnabled)
             .put("smsSendOperationShadowEnabled", config.smsSendOperationShadowEnabled)
             .put("homeListDensity", config.homeListDensity)
@@ -50,6 +53,12 @@ internal object BackupUiSettings {
         if (json.has("showLetterAvatars")) require(json.get("showLetterAvatars") is Boolean)
         if (json.has("useRecycleBin")) require(json.get("useRecycleBin") is Boolean)
         if (json.has("enableLowBatteryReminder")) require(json.get("enableLowBatteryReminder") is Boolean)
+        if (json.has("enablePowerDisconnectReminder")) require(json.get("enablePowerDisconnectReminder") is Boolean)
+        if (json.has("enableSimHealthAlert")) require(json.get("enableSimHealthAlert") is Boolean)
+        if (json.has("autoCleanExpiredOtpDays")) {
+            require(json.get("autoCleanExpiredOtpDays") is Int)
+            require(json.getInt("autoCleanExpiredOtpDays") in 0..365)
+        }
         if (json.has("shadowOperationTrackingEnabled")) require(json.get("shadowOperationTrackingEnabled") is Boolean)
         if (json.has("smsSendOperationShadowEnabled")) require(json.get("smsSendOperationShadowEnabled") is Boolean)
         if (json.has("homeListDensity")) require(json.get("homeListDensity") is Int)
@@ -82,6 +91,9 @@ internal object BackupUiSettings {
         if (json.has("showLetterAvatars")) config.showLetterAvatars = json.getBoolean("showLetterAvatars")
         if (json.has("useRecycleBin")) config.useRecycleBin = json.getBoolean("useRecycleBin")
         if (json.has("enableLowBatteryReminder")) config.enableLowBatteryReminder = json.getBoolean("enableLowBatteryReminder")
+        if (json.has("enablePowerDisconnectReminder")) config.enablePowerDisconnectReminder = json.getBoolean("enablePowerDisconnectReminder")
+        if (json.has("enableSimHealthAlert")) config.enableSimHealthAlert = json.getBoolean("enableSimHealthAlert")
+        if (json.has("autoCleanExpiredOtpDays")) config.autoCleanExpiredOtpDays = json.getInt("autoCleanExpiredOtpDays").coerceIn(0, 90)
         if (json.has("shadowOperationTrackingEnabled")) config.shadowOperationTrackingEnabled = json.getBoolean("shadowOperationTrackingEnabled")
         if (json.has("smsSendOperationShadowEnabled")) config.smsSendOperationShadowEnabled = json.getBoolean("smsSendOperationShadowEnabled")
         if (json.has("homeListDensity")) config.homeListDensity = json.getInt("homeListDensity")
@@ -94,6 +106,10 @@ internal object BackupUiSettings {
         if (json.has("whitelistedNumbers")) config.whitelistedNumbers = json.getJSONArray("whitelistedNumbers").let { a -> (0 until a.length()).map { a.getString(it) }.toSet() }
         if (json.has("blacklistedNumbers")) config.blacklistedNumbers = json.getJSONArray("blacklistedNumbers").let { a -> (0 until a.length()).map { a.getString(it) }.toSet() }
         if (json.has("lowBatteryChannels")) config.lowBatteryChannels = json.getJSONArray("lowBatteryChannels").let { a -> (0 until a.length()).map { a.getString(it) }.toSet() }
-        if (json.has("lowBatteryChannelInstanceIds")) config.lowBatteryChannelInstanceIds = json.getJSONArray("lowBatteryChannelInstanceIds").let { a -> (0 until a.length()).map { a.getString(it) }.toSet() }
+        if (json.has("lowBatteryChannelInstanceIds")) {
+            config.lowBatteryChannelInstanceIds = json.getJSONArray("lowBatteryChannelInstanceIds").let { a -> (0 until a.length()).map { a.getString(it) }.toSet() }
+        } else if (json.has("lowBatteryChannels")) {
+            config.clearLowBatteryInstanceSelection()
+        }
     }
 }

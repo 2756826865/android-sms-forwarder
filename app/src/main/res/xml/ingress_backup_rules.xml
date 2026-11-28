@@ -25,4 +25,16 @@
     <exclude domain="sharedpref" path="forwarding_fallback.xml" />
     <exclude domain="sharedpref" path="remote_control_receipt.xml" />
     <exclude domain="sharedpref" path="remote_control_receipt_pending.xml" />
+    <exclude domain="sharedpref" path="multi_forward_config.xml" />
+    <exclude domain="sharedpref" path="hardware_alert_state.xml" />
+    <exclude domain="sharedpref" path="network_failover_sms_state.xml" />
+    <exclude domain="sharedpref" path="burst_flood_digest.xml" />
+    <exclude domain="sharedpref" path="auto_reply_audit_history.xml" />
+    <exclude domain="sharedpref" path="keep_number_scheduler.xml" />
+    <exclude domain="sharedpref" path="expired_otp_cleaner_state.xml" />
+    <exclude domain="sharedpref" path="remote_sms_command.xml" />
+    <exclude domain="sharedpref" path="auto_reply_limits.xml" />
+    <exclude domain="sharedpref" path="auto_reply_submission_claims.xml" />
+    <exclude domain="sharedpref" path="call_state_transient.xml" />
+    <exclude domain="sharedpref" path="sms_auto_reply.xml" />
 </full-backup-content>

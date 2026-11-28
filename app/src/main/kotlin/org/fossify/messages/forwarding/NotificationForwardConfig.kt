@@ -2,6 +2,39 @@ package org.fossify.messages.forwarding
 
 import android.content.Context
 import android.provider.Telephony
+import org.json.JSONArray
+import org.json.JSONObject
+
+data class AppNotificationRoute(
+    val packageName: String,
+    val includeKeyword: String = "",
+    val channelInstanceIds: Set<String> = emptySet(),
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("packageName", packageName.trim())
+        .put("includeKeyword", includeKeyword.trim())
+        .put("channelInstanceIds", JSONArray(channelInstanceIds.toList()))
+
+    companion object {
+        fun fromJson(obj: JSONObject): AppNotificationRoute? {
+            val pkg = obj.optString("packageName").trim()
+            if (pkg.isBlank()) return null
+            val idsArr = obj.optJSONArray("channelInstanceIds")
+            val ids = buildSet {
+                if (idsArr != null) {
+                    for (i in 0 until idsArr.length()) {
+                        idsArr.optString(i).trim().takeIf(String::isNotBlank)?.let(::add)
+                    }
+                }
+            }
+            return AppNotificationRoute(
+                packageName = pkg,
+                includeKeyword = obj.optString("includeKeyword").trim(),
+                channelInstanceIds = ids,
+            )
+        }
+    }
+}
 
 class NotificationForwardConfig(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -59,6 +92,26 @@ class NotificationForwardConfig(context: Context) {
         get() = prefs.getBoolean(KEY_SKIP_SYSTEM_SMS_WHEN_DEFAULT, true)
         set(value) = prefs.edit().putBoolean(KEY_SKIP_SYSTEM_SMS_WHEN_DEFAULT, value).apply()
 
+    /** 按第三方 App 独立配置关键词过滤与专属转发通道实例（如微信收款 -> 财务群，监控 App -> 运维飞书）。 */
+    var appRoutes: List<AppNotificationRoute>
+        get() = runCatching {
+            val raw = prefs.getString(KEY_APP_ROUTES, "[]").orEmpty()
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let(AppNotificationRoute::fromJson)?.let(::add)
+                }
+            }
+        }.getOrDefault(emptyList())
+        set(value) {
+            val arr = JSONArray()
+            value.distinctBy { it.packageName }.forEach { arr.put(it.toJson()) }
+            prefs.edit().putString(KEY_APP_ROUTES, arr.toString()).apply()
+        }
+
+    fun getRouteForPackage(packageName: String): AppNotificationRoute? =
+        appRoutes.firstOrNull { it.packageName == packageName }
+
     companion object {
         private const val PREFS_NAME = "notification_forward_config"
         private const val KEY_ENABLED = "notification_forward_enabled"
@@ -68,6 +121,7 @@ class NotificationForwardConfig(context: Context) {
         private const val KEY_MIGRATED_SYS_SMS_V1 = "notification_forward_migrated_sys_sms_v1"
         private const val KEY_CUSTOM_TEMPLATE = "notification_forward_custom_template"
         private const val KEY_SKIP_SYSTEM_SMS_WHEN_DEFAULT = "notification_forward_skip_system_sms_when_default"
+        private const val KEY_APP_ROUTES = "notification_forward_app_routes_json"
 
         const val DEFAULT_TEMPLATE = "【{{APP_NAME}} 通知】\n{{TITLE}}\n{{CONTENT}}"
 

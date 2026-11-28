@@ -215,6 +215,36 @@ fun RuleEditorScreen(
                                 )
                             )
                         }
+
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "命中后停止匹配后续规则",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = primaryText
+                                )
+                                Text(
+                                    text = "开启后，一旦本规则命中将跳过优先级更低的其他规则",
+                                    fontSize = 11.sp,
+                                    color = secondaryText
+                                )
+                            }
+                            Switch(
+                                checked = uiState.stopOnMatch,
+                                onCheckedChange = viewModel::updateStopOnMatch,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = Color.White,
+                                    checkedTrackColor = BrandGreen
+                                )
+                            )
+                        }
                     }
                 }
             }

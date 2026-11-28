@@ -26,21 +26,22 @@ object ForwardingChannels {
     const val GOTIFY = "gotify"
     const val NTFY = "ntfy"
     const val SERVERCHAN3 = "serverchan3"
+    const val MQTT = "mqtt"
 
     val networkChannels = setOf(
         PUSHPLUS, WXPUSHER, WECHAT_TEST, QQ, WECOM_APP, WECOM, WECOM_BOT, WECOM_STREAM,
         FEISHU_APP, FEISHU_BOT, FEISHU, DINGTALK, BARK, WEBSOCKET,
-        TELEGRAM, DISCORD, TENCENT_CLOUD, EMAIL, CUSTOM_WEBHOOK, GOTIFY, NTFY, SERVERCHAN3
+        TELEGRAM, DISCORD, TENCENT_CLOUD, EMAIL, CUSTOM_WEBHOOK, GOTIFY, NTFY, SERVERCHAN3, MQTT
     )
 
     val allRuleChannels = listOf(
         PUSHPLUS, WXPUSHER, WECHAT_TEST, QQ, WECOM_APP, WECOM_BOT, WECOM_STREAM,
         FEISHU_APP, FEISHU_BOT, DINGTALK, BARK, WEBSOCKET,
-        TELEGRAM, DISCORD, TENCENT_CLOUD, EMAIL, SMS_DIRECT, CUSTOM_WEBHOOK, CHANNEL_GROUP, GOTIFY, NTFY, SERVERCHAN3
+        TELEGRAM, DISCORD, TENCENT_CLOUD, EMAIL, SMS_DIRECT, CUSTOM_WEBHOOK, CHANNEL_GROUP, GOTIFY, NTFY, SERVERCHAN3, MQTT
     )
 
     val lowBatteryChannels = listOf(
-        PUSHPLUS, WXPUSHER, BARK, GOTIFY, NTFY, SERVERCHAN3, DINGTALK, FEISHU, WECOM, WECOM_BOT, WECOM_STREAM, EMAIL, SMS_DIRECT
+        PUSHPLUS, WXPUSHER, BARK, GOTIFY, NTFY, SERVERCHAN3, MQTT, DINGTALK, FEISHU, WECOM, WECOM_BOT, WECOM_STREAM, EMAIL, SMS_DIRECT
     )
 
     fun displayName(channel: String): String = when (channel) {
@@ -66,6 +67,7 @@ object ForwardingChannels {
         GOTIFY -> "Gotify"
         NTFY -> "ntfy 推送"
         SERVERCHAN3 -> "Server酱³"
+        MQTT -> "MQTT 物联网总线"
         else -> channel
     }
 }

@@ -83,3 +83,9 @@
 -keepattributes Signature,*Annotation*
 -keep class com.lark.oapi.event.model.** { *; }
 -keep class com.lark.oapi.service.im.v1.model.** { *; }
+
+# WorkManager 反射实例化所有自定义 Worker / CoroutineWorker，必须保留类名与双参构造器。
+-keep class org.fossify.messages.** extends androidx.work.ListenableWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+}
+

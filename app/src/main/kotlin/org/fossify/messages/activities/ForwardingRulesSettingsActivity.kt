@@ -127,6 +127,7 @@ class ForwardingRulesSettingsActivity : SimpleActivity() {
         loadingEditor = true
         binding.rulesName.setText(rule.name)
         binding.ruleItemEnabled.isChecked = rule.enabled
+        binding.ruleItemStopOnMatch.isChecked = rule.stopOnMatch
         binding.rulesMatchMode.setSelection(if (rule.matchMode == ForwardingRule.MATCH_ANY) 1 else 0)
         binding.rulesSimScope.setSelection(
             when (rule.simScope) {
@@ -183,6 +184,7 @@ class ForwardingRulesSettingsActivity : SimpleActivity() {
         return (existing ?: ForwardingRule(name = fallbackName)).copy(
             name = binding.rulesName.text?.toString().orEmpty().trim().ifBlank { fallbackName },
             enabled = binding.ruleItemEnabled.isChecked,
+            stopOnMatch = binding.ruleItemStopOnMatch.isChecked,
             matchMode = newMatchMode,
             simScope = when (binding.rulesSimScope.selectedItemPosition) {
                 1 -> ForwardingRule.SIM_1

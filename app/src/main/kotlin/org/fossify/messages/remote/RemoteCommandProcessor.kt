@@ -179,6 +179,113 @@ object RemoteCommandProcessor {
             customPrefix
         )
 
+        // 步骤 5a: 只读远程查询指令（/状态、/查短信、/查来电）优先匹配与原路回复
+        val queryAction = RemoteQueryExecutor.parseQuery(normalizedRawContent, customPrefix)
+            ?: RemoteQueryExecutor.parseQuery(envelope.rawContent, customPrefix)
+        if (queryAction != null) {
+            if (instance != null && instance.quietHoursEnabled) {
+                val currentHour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+                if (isTimeInQuietHours(currentHour, instance.quietHoursStart, instance.quietHoursEnd)) {
+                    return RemoteProcessResult.Rejected(null, "QUIET_HOURS_BLOCKED", "处于夜间免打扰时段")
+                }
+            }
+            val idempotencyKey = envelope.sourceInstanceId.takeIf(String::isNotBlank)
+                ?.let { "$it:${envelope.sourceMessageKey}" } ?: envelope.sourceMessageKey
+            if (isSmsSource) {
+                val ownNumbers = runCatching {
+                    val multiCfg = org.fossify.messages.forwarding.MultiForwardConfig(context)
+                    buildSet {
+                        add(multiCfg.simOneNumber)
+                        add(multiCfg.simTwoNumber)
+                        SubscriptionResolver.getActiveSubscriptionSnapshots(context).forEach { add(it.number) }
+                    }
+                }.getOrDefault(emptySet())
+                if (org.fossify.messages.forwarding.SmsDirectBillingPolicy.isSelfNumber(envelope.senderId, ownNumbers)) {
+                    return RemoteProcessResult.Rejected("", "SELF_NUMBER_LOOP", "查询发件人为本机号码，拒绝回发短信")
+                }
+                val hasSmsPerm = runBlocking {
+                    XXPermissionGateway.check(context, PermissionCapability.SEND_SMS)
+                }
+                if (!hasSmsPerm) {
+                    return RemoteProcessResult.Rejected("", "PERMISSION_DENIED", "系统未授予发送短信权限 (SEND_SMS)")
+                }
+            }
+            val queryCmdContext = RemoteCommandContext(
+                sourceType = mapSourceTypeToLegacy(envelope.sourceType),
+                sourceMessageKey = "query:$idempotencyKey",
+                commandType = RemoteCommandType.SEND_SMS,
+                rawTarget = envelope.senderId.ifBlank { "query" },
+                rawPayload = normalizedRawContent.take(120),
+                requestedSimMode = 0,
+                rawRequester = envelope.senderId,
+                receivedAt = envelope.receivedAt
+            )
+            val queryClaim = runBlocking {
+                RemoteCommandRepository.claimOrGetDuplicate(context, queryCmdContext)
+            }
+            if (queryClaim is RemoteCommandRepository.ClaimResult.Duplicate) {
+                return RemoteProcessResult.Duplicate(queryClaim.existingCommandId)
+            }
+            if (instance != null && !remoteRepo.tryRecordMessageReceived(instance.id)) {
+                return RemoteProcessResult.Rejected(null, "RATE_LIMITED", "已达到该远程来源频率上限")
+            }
+            if (isSmsSource) {
+                val smsCfg = RemoteSmsCommandConfig(context)
+                if (smsCfg.isRateLimited(envelope.senderId)) {
+                    return RemoteProcessResult.Rejected(null, "RATE_LIMITED", "已达到短信远程指令频率上限")
+                }
+                if (!smsCfg.claimCrossPathCommand(envelope.senderId, "QUERY", normalizedRawContent)) {
+                    return RemoteProcessResult.Duplicate("cross-path-query")
+                }
+                smsCfg.markExecution(envelope.senderId)
+            }
+            val replyText = RemoteQueryExecutor.execute(context, queryAction, compactForSms = isSmsSource)
+            if (isSmsSource) {
+                val sendMode = instance?.defaultSimMode ?: SimSendResolver.MODE_FOLLOW_RECEIVE
+                val uniqueFp = sha256("query-${envelope.sourceType.name}-$idempotencyKey")
+                RemoteSmsCommandWorker.enqueue(
+                    context = context,
+                    target = envelope.senderId,
+                    content = replyText,
+                    subId = envelope.subscriptionId,
+                    uniqueId = uniqueFp,
+                    sendMode = sendMode,
+                    requester = envelope.senderId,
+                    source = SOURCE_SMS,
+                    commandId = "",
+                    externalCommandId = envelope.sourceMessageKey,
+                    sourceInstanceId = envelope.sourceInstanceId
+                )
+            } else {
+                val pending = RemoteControlPendingReceipt(
+                    target = "本机状态查询",
+                    content = normalizedRawContent.take(64),
+                    source = mapSourceLabel(envelope.sourceType),
+                    requester = envelope.extraMeta["receiptTarget"].orEmpty().ifBlank { envelope.senderId },
+                    awaitDelivered = false,
+                    commandId = "query-${System.currentTimeMillis()}",
+                    externalCommandId = envelope.sourceMessageKey,
+                    sourceInstanceId = envelope.sourceInstanceId,
+                )
+                val deliveredDirect = org.fossify.messages.remote.runtime.RemoteSourceRuntimeManager
+                    .getInstance(context)
+                    .sendDirectReceipt(pending, "查询结果", replyText)
+                if (!deliveredDirect && envelope.sourceType == RemoteSourceType.EMAIL) {
+                    RemoteControlReceiptForwarder.forwardImmediate(
+                        context,
+                        "查询结果",
+                        pending.copy(content = replyText),
+                    )
+                }
+            }
+            return RemoteProcessResult.Success(
+                commandId = "query",
+                target = envelope.senderId.ifBlank { "query" },
+                content = replyText,
+                sendMode = 0
+            )
+        }
+
         val parsedCommand = RemoteSmsCommand.parse(normalizedRawContent, customPrefix)
             ?: RemoteSmsCommand.parse(envelope.rawContent, customPrefix)
             ?: return RemoteProcessResult.Ignored("内容不符合远程发信命令语法规范")
@@ -424,6 +531,7 @@ object RemoteCommandProcessor {
         RemoteSourceType.EMAIL -> RemoteCommandSourceType.EMAIL
         RemoteSourceType.TELEGRAM -> RemoteCommandSourceType.TELEGRAM
         RemoteSourceType.WEBSOCKET -> RemoteCommandSourceType.WEBSOCKET
+        RemoteSourceType.MQTT -> "MQTT"
     }
 
     private fun mapSourceLabel(type: RemoteSourceType): String = when (type) {
@@ -434,6 +542,7 @@ object RemoteCommandProcessor {
         RemoteSourceType.EMAIL -> SOURCE_EMAIL
         RemoteSourceType.TELEGRAM -> SOURCE_TELEGRAM
         RemoteSourceType.WEBSOCKET -> SOURCE_WEBSOCKET
+        RemoteSourceType.MQTT -> "mqtt"
     }
 
     private fun sha256(value: String): String = MessageDigest.getInstance("SHA-256")

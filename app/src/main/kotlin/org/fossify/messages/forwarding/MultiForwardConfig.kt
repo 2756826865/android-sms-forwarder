@@ -606,6 +606,53 @@ class MultiForwardConfig(
         get() = prefs.getInt(KEY_SMS_DIRECT_HOUR_LIMIT, DEFAULT_SMS_DIRECT_HOUR_LIMIT).coerceIn(1, 1000)
         set(value) = prefs.edit().putInt(KEY_SMS_DIRECT_HOUR_LIMIT, value.coerceIn(1, 1000)).apply()
 
+    /** 假 Wi-Fi / 网络通道终态失败时自动降级走短信直发（默认关闭，防意外资费）。 */
+    var smsDirectNetworkFailoverEnabled: Boolean
+        get() = prefs.getBoolean("sms_direct_network_failover_enabled", false)
+        set(value) = prefs.edit().putBoolean("sms_direct_network_failover_enabled", value).apply()
+
+    /** 网络失败降级短信直发仅对包含验证码的短信生效（默认开启）。 */
+    var smsDirectFailoverOtpOnly: Boolean
+        get() = prefs.getBoolean("sms_direct_failover_otp_only", true)
+        set(value) = prefs.edit().putBoolean("sms_direct_failover_otp_only", value).apply()
+
+    /** 网络失败降级短信直发每日硬上限条数（默认 5 条）。 */
+    var smsDirectFailoverDailyLimit: Int
+        get() = prefs.getInt("sms_direct_failover_daily_limit", 5).coerceIn(1, 50)
+        set(value) = prefs.edit().putInt("sms_direct_failover_daily_limit", value.coerceIn(1, 50)).apply()
+
+    /** 恶意短信轰炸自动折叠汇总推送保护（默认关闭，开启后 30s 超阈值自动聚合摘要）。 */
+    var burstProtectionEnabled: Boolean
+        get() = prefs.getBoolean("burst_protection_enabled", false)
+        set(value) = prefs.edit().putBoolean("burst_protection_enabled", value).apply()
+
+    /** 30 秒内触发防轰炸聚合的短信条数阈值（默认 8 条）。 */
+    var burstThresholdCount: Int
+        get() = prefs.getInt("burst_threshold_count", 8).coerceIn(5, 50)
+        set(value) = prefs.edit().putInt("burst_threshold_count", value.coerceIn(5, 50)).apply()
+
+    /** 钉钉 / 飞书 / 企微机器人富文本高亮卡片模式（默认开启，高亮验证码与品牌签名）。 */
+    var richBotCardEnabled: Boolean
+        get() = prefs.getBoolean("rich_bot_card_enabled", false)
+        set(value) = prefs.edit().putBoolean("rich_bot_card_enabled", value).apply()
+
+    /** 收到彩信（MMS）时自动提取文本与附件摘要转发（默认关闭）。 */
+    var forwardMmsSummary: Boolean
+        get() = prefs.getBoolean("forward_mms_summary", false)
+        set(value) = prefs.edit().putBoolean("forward_mms_summary", value).apply()
+
+    /** 内置局域网 / Tailscale HTTP API 服务开关（默认关闭，开启需配置 Bearer Token）。 */
+    var localHttpApiEnabled: Boolean
+        get() = prefs.getBoolean("local_http_api_enabled", false)
+        set(value) = prefs.edit().putBoolean("local_http_api_enabled", value).apply()
+
+    var localHttpApiPort: Int
+        get() = prefs.getInt("local_http_api_port", 8787).coerceIn(1024, 65535)
+        set(value) = prefs.edit().putInt("local_http_api_port", value.coerceIn(1024, 65535)).apply()
+
+    fun saveLocalHttpApiToken(token: String): Boolean = saveSecret("local_http_api_token", token)
+    fun localHttpApiToken(): String = getSecret("local_http_api_token")
+
     fun smsDirectPhone() = getSecret(KEY_SMS_DIRECT_PHONE)
 
     // 16. 自定义 Webhook

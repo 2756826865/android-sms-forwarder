@@ -21,15 +21,8 @@ class HttpChannelPlugin(
     override val displayName: String = "HTTP Webhook"
 ) : ForwardChannelPlugin {
 
-    private val httpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .build()
-    }
+    private val httpClient: OkHttpClient
+        get() = org.fossify.messages.forwarding.ForwardingHttpClient.sharedClient
 
     override fun validateConfig(config: Map<String, String>): Boolean {
         val url = config["url"] ?: config["webhook_url"] ?: config["endpoint"]
@@ -55,35 +48,43 @@ class HttpChannelPlugin(
         }
 
         val requestBodyText = payload.rawContentForTransmission ?: "{}"
-        val mediaType = "application/json; charset=utf-8".toMediaTypeOrNull()
-        val body = requestBodyText.toRequestBody(mediaType)
-
-        val requestBuilder = Request.Builder()
-            .url(url)
-            .post(body)
-
+        val parsedHeaders = LinkedHashMap<String, String>()
         payload.targetConfig["headers"]?.let { customHeaders ->
-            customHeaders.split(";").forEach { headerPair ->
-                val parts = headerPair.split(":", limit = 2)
-                if (parts.size == 2) {
-                    requestBuilder.addHeader(parts[0].trim(), parts[1].trim())
+            val lines = if ('\n' in customHeaders) customHeaders.lines() else customHeaders.split(';')
+            lines.forEach { headerPair ->
+                val sep = headerPair.indexOf(':')
+                if (sep > 0) {
+                    val k = headerPair.substring(0, sep).trim()
+                    val v = headerPair.substring(sep + 1).trim()
+                    if (k.isNotEmpty()) parsedHeaders[k] = v
                 }
             }
         }
 
         try {
-            val response = httpClient.newCall(requestBuilder.build()).execute()
-            val code = response.code
-            response.close()
-
+            val res = org.fossify.messages.forwarding.ForwardingHttpClient.executeRaw(
+                url = url,
+                method = payload.targetConfig["method"]?.ifBlank { "POST" } ?: "POST",
+                bodyText = requestBodyText,
+                contentType = payload.targetConfig["contentType"]?.ifBlank { "application/json; charset=utf-8" }
+                    ?: "application/json; charset=utf-8",
+                headers = parsedHeaders,
+                connectTimeoutMs = 10_000,
+                readTimeoutMs = 12_000,
+            )
+            val code = res.statusCode
             when (code) {
                 in 200..299 -> ChannelResult.Success
                 in 500..599, 408, 429 -> ChannelResult.Retry("HTTP $code Server Error / Rate Limit")
                 in 400..499 -> ChannelResult.Failed("HttpError$code", "Client error $code (Fatal)")
                 else -> ChannelResult.Retry("Unexpected HTTP $code")
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: org.fossify.messages.forwarding.PreSubmitNetworkFailure) {
+            ChannelResult.Retry("Pre-submit network error: ${e.message}")
         } catch (e: IOException) {
-            ChannelResult.Retry("Network IO Exception: ${e.message}")
+            ChannelResult.Failed("OutcomeUnknown", "Post-submit IO exception (no auto-retry to avoid duplicate): ${e.message}")
         } catch (e: Exception) {
             ChannelResult.Failed(e.javaClass.simpleName, e.message ?: "Unknown HTTP exception")
         }

@@ -493,6 +493,17 @@
         </service>
 
         <service
+            android:name=".services.ForwardingQuickTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_qs_pause_forwarding"
+            android:label="短信自动转发"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <service
             android:name=".autofill.SmsAutofillAccessibilityService"
             android:label="短信转发器 - 验证码自动填充服务"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"

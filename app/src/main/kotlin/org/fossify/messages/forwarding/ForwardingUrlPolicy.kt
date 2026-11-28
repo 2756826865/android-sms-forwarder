@@ -27,10 +27,17 @@ object ForwardingUrlPolicy {
             return host == "::1" || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe8") ||
                 host.startsWith("fe9") || host.startsWith("fea") || host.startsWith("feb")
         }
-        if (host.none { it == '.' }) return true
+        if ('.' !in host) {
+            // Reject dotless decimal/hex IPv4 forms such as http://2130706433 or http://0x08080808
+            if (host.all { it.isDigit() }) return false
+            if (host.startsWith("0x", ignoreCase = true)) return false
+            return host.all { it.isLetterOrDigit() || it == '-' || it == '_' } && host.any { it.isLetter() }
+        }
 
-        val octets = host.split('.').map { it.toIntOrNull() ?: return false }
-        if (octets.size != 4 || octets.any { it !in 0..255 }) return false
+        val segments = host.split('.')
+        if (segments.size != 4 || segments.any { it.isEmpty() || (it.length > 1 && it.startsWith('0')) }) return false
+        val octets = segments.map { it.toIntOrNull() ?: return false }
+        if (octets.any { it !in 0..255 }) return false
         return octets[0] == 10 ||
             octets[0] == 127 ||
             octets[0] == 169 && octets[1] == 254 ||

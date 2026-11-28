@@ -56,6 +56,7 @@ class RuleEditorViewModel(
                         conditions = existing.conditions,
                         actions = existing.actions,
                         customTemplate = existing.customTemplate,
+                        stopOnMatch = existing.stopOnMatch,
                         regexReplacements = existing.regexReplacements,
                         doNotDisturbEnabled = existing.doNotDisturbEnabled,
                         dndStart = existing.dndStart,
@@ -96,6 +97,10 @@ class RuleEditorViewModel(
 
     fun updatePriority(priority: Int) {
         _uiState.update { it.copy(priority = priority) }
+    }
+
+    fun updateStopOnMatch(stopOnMatch: Boolean) {
+        _uiState.update { it.copy(stopOnMatch = stopOnMatch) }
     }
 
     fun updateSimScope(simScope: String) {
@@ -416,6 +421,7 @@ class RuleEditorViewModel(
             conditions = state.conditions,
             actions = state.actions,
             customTemplate = state.customTemplate.trim(),
+            stopOnMatch = state.stopOnMatch,
             regexReplacements = state.regexReplacements,
             doNotDisturbEnabled = state.doNotDisturbEnabled,
             dndStart = state.dndStart.trim(),

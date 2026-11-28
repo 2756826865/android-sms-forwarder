@@ -139,11 +139,23 @@ class NotificationForwardListenerService : NotificationListenerService() {
 
         // 5. 检查外部通道通知转发开关（向飞书、钉钉、Webhook 等分发第三方应用通知）
         if (!config.enabled) return
+        if (org.fossify.messages.forwarding.ForwardingPauseController.isPaused(applicationContext, now)) return
         if (config.ignoreOngoing && isOngoing) return
 
-        // 6. 检查包名白名单（严格遵从用户勾选的白名单）
+        // 6. 检查包名白名单与按应用独立路由规则
+        val appRoute = config.getRouteForPackage(packageName)
         val targetPackages = config.targetPackageNames
-        if (packageName !in targetPackages) return
+        if (packageName !in targetPackages && appRoute == null) return
+
+        if (appRoute != null && appRoute.includeKeyword.isNotBlank()) {
+            val keywords = appRoute.includeKeyword.split(',', '，', ';', '；', '\n')
+                .map(String::trim)
+                .filter(String::isNotBlank)
+            val combined = "$title\n$text"
+            if (keywords.isNotEmpty() && keywords.none { combined.contains(it, ignoreCase = true) }) {
+                return
+            }
+        }
 
         val appName = getApplicationLabel(packageName)
         val effectiveTitle = extractedSender.ifBlank { title }
@@ -158,8 +170,16 @@ class NotificationForwardListenerService : NotificationListenerService() {
         ).stripInvisibleAndTrim()
         if (forwardBody.isBlank()) return
 
-        // 7. 靶向分发至已启用的各通道实例
-        dispatchToChannels(config, appName, forwardBody, now, sbn.id, resolvedSubId)
+        // 7. 靶向分发至已启用的各通道实例（优先按 App 专属路由分流）
+        dispatchToChannels(
+            config = config,
+            senderName = appName,
+            body = forwardBody,
+            receivedAt = now,
+            notificationId = sbn.id,
+            subscriptionId = resolvedSubId,
+            overrideInstanceIds = appRoute?.channelInstanceIds?.takeIf { it.isNotEmpty() }
+        )
     }
 
     @Suppress("DEPRECATION")
@@ -231,23 +251,28 @@ class NotificationForwardListenerService : NotificationListenerService() {
         body: String,
         receivedAt: Long,
         notificationId: Int,
-        subscriptionId: Int = android.telephony.SubscriptionManager.INVALID_SUBSCRIPTION_ID
+        subscriptionId: Int = android.telephony.SubscriptionManager.INVALID_SUBSCRIPTION_ID,
+        overrideInstanceIds: Set<String>? = null,
     ) {
         val channelRepo = ChannelRepository.getInstance(applicationContext)
         val allEnabledInstances = channelRepo.getEnabledInstances().filterNot { it.id.startsWith("catalog:") }
 
-        val targetInstances = if (config.hasChannelSelection) {
-            val selectedIds = config.channelInstanceIds
-            allEnabledInstances.filter { it.id in selectedIds }
-        } else {
-            // Never implicitly broadcast third-party app notifications over paid carrier SMS!
-            allEnabledInstances.filter {
-                it.channelType != org.fossify.messages.forwarding.ForwardingChannels.SMS_DIRECT
+        val targetInstances = when {
+            !overrideInstanceIds.isNullOrEmpty() -> allEnabledInstances.filter { it.id in overrideInstanceIds }
+            config.hasChannelSelection -> {
+                val selectedIds = config.channelInstanceIds
+                allEnabledInstances.filter { it.id in selectedIds }
+            }
+            else -> {
+                // Never implicitly broadcast third-party app notifications over paid carrier SMS!
+                allEnabledInstances.filter {
+                    it.channelType != org.fossify.messages.forwarding.ForwardingChannels.SMS_DIRECT
+                }
             }
         }
 
         val multiConfig = MultiForwardConfig(applicationContext)
-        val legacyChannels = if (!config.hasChannelSelection) {
+        val legacyChannels = if (overrideInstanceIds.isNullOrEmpty() && !config.hasChannelSelection) {
             val instanceTypes = allEnabledInstances.map { it.channelType }.toSet()
             multiConfig.enabledChannelIds().filterNot {
                 it in instanceTypes || it == org.fossify.messages.forwarding.ForwardingChannels.SMS_DIRECT

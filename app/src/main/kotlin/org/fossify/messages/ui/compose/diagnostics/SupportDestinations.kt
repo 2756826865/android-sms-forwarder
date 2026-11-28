@@ -57,14 +57,11 @@ internal fun openSupportDestination(context: Context, destination: String) {
                 catch (_: android.content.ActivityNotFoundException) { context.startActivity(intent) }
             }
             "app:changelog" -> showTextDialog(
-                "1.3.1 更新日志",
-                "• 收发守恒与防漏发加固：广播与通知配对制防重支持连发同内容验证码 1:1 守恒；" +
-                    "通知兜底无真实号码或 0 命中时自动释放占位，确保广播与补偿扫描不漏发。\n" +
-                    "• 零误扣费与远控安全：第三方通知默认隔离短信直发，规则绑定直发严守命中范围；" +
-                    "远程短信指令增加跨路径去重，群发短信支持落盘断点续发防重试双扣费。\n" +
-                    "• 全协议栈与系统稳定性：修复 Android 12+ 前台服务超时崩溃与数据库跨版本升级自愈；" +
-                    "优化 SMTP/OAuth 提交前重试、QQ/Webhook/ntfy/WxPusher 协议细节与跨天免打扰。\n" +
-                    "• 经典版与开发版全量对齐：打通多实例渠道、远控来源、规则引擎、备份恢复双向同步，消除列表卡顿。"
+                "1.3.2 更新日志",
+                "• 硬件与异常守护：新增外接电源断开告警、SIM 卡掉卡/无服务告警、来电响铃第 1 秒即时推送与彩信 MMS 摘要转发。\n" +
+                    "• 极端网络与展示增强：新增假 Wi-Fi 网络终态失败自动降级短信直发、防短信轰炸自动折叠摘要推送、钉钉/飞书/企微富文本高亮卡片与一键临时静音快捷磁贴。\n" +
+                    "• 远控生态与极客协议：全渠道远程支持 /状态、/查短信、/查来电 只读查询；新增 MQTT 3.1.1 双向通道、内置局域网/Tailscale HTTP API 服务、周期循环自动保号发信与自动回复审计记录。\n" +
+                    "• 引擎性能与收件箱体验：全通道共享 OkHttp 连接池、规则模板全占位符统一、规则命中即停止 (stopOnMatch) 与本机真实短信批量仿真、通知按应用独立路由、AES-256-GCM 密码加密备份 (.sfenc)、会话分类胶囊与过期验证码自动移入回收站。"
             )
             else -> context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(destination)))
         }

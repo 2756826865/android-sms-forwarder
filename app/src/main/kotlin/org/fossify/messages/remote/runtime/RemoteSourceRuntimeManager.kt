@@ -42,6 +42,7 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
                 is RuntimeHandle.Email -> handle.poller.onNetworkChanged()
                 is RuntimeHandle.DingTalk -> handle.client.onNetworkChanged()
                 is RuntimeHandle.WeCom -> handle.client.onNetworkChanged()
+                is RuntimeHandle.Mqtt -> handle.client.onNetworkChanged()
                 // Feishu's SDK owns automatic reconnect; do not start a competing SDK connection.
                 is RuntimeHandle.Feishu -> Unit
                 is RuntimeHandle.Passive -> Unit
@@ -122,6 +123,14 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
             val poller: EmailRemoteCommandPoller
         ) : RuntimeHandle() {
             override fun stop() = poller.stop()
+        }
+
+        data class Mqtt(
+            override val instanceId: String,
+            override val configFingerprint: String,
+            val client: org.fossify.messages.forwarding.MqttRemoteClient
+        ) : RuntimeHandle() {
+            override fun stop() = client.stop()
         }
     }
 
@@ -412,6 +421,24 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
                     MultiForwardConfig(appContext).appendEmailRemoteLog("[${instance.name}] $status")
                 })
             }
+            RemoteSourceType.MQTT -> {
+                val brokerUrl = instance.optString("brokerUrl")
+                val cmdTopic = instance.optString("commandTopic")
+                if (brokerUrl.isNotBlank() && cmdTopic.isNotBlank()) {
+                    val client = org.fossify.messages.forwarding.MqttRemoteClient(
+                        context = appContext,
+                        sourceInstanceId = instance.id,
+                        brokerUrl = brokerUrl,
+                        commandTopic = cmdTopic,
+                        replyTopic = instance.optString("replyTopic"),
+                        username = instance.optString("username"),
+                        password = instance.optString("password"),
+                    )
+                    val handle = RuntimeHandle.Mqtt(instance.id, fingerprint, client)
+                    runningHandles[instance.id] = handle
+                    client.start()
+                }
+            }
         }
     }
 
@@ -549,6 +576,10 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
             RemoteSourceType.WECOM -> {
                 val handle = runningHandles[sourceInstanceId] as? RuntimeHandle.WeCom ?: return false
                 handle.client.sendReply(pending.requester, "【短信远程指令回执】\n$body")
+            }
+            RemoteSourceType.MQTT -> {
+                val handle = runningHandles[sourceInstanceId] as? RuntimeHandle.Mqtt ?: return false
+                handle.client.sendReply("【短信远程指令回执】\n$body")
             }
             RemoteSourceType.SMS,
             RemoteSourceType.EMAIL -> false

@@ -666,6 +666,27 @@ object ChannelTestSender {
                     )
                     "WebSocket 消息已加入发送队列（服务端接收待确认）"
                 }
+                ForwardingChannels.MQTT -> {
+                    val brokerUrl = instance.optString("brokerUrl")
+                    val topic = instance.optString("topic")
+                    require(brokerUrl.isNotBlank() && topic.isNotBlank()) { "MQTT Broker 地址和 Topic 不能为空" }
+                    val testPayload = JSONObject()
+                        .put("title", title)
+                        .put("content", content)
+                        .put("sender", "10086")
+                        .put("time", System.currentTimeMillis())
+                        .toString()
+                    MqttProtocol.publishOnce(
+                        brokerUrl = brokerUrl,
+                        topic = topic,
+                        payload = testPayload,
+                        username = instance.optString("username"),
+                        password = instance.optString("password"),
+                        qos = instance.optInt("qos", 1),
+                        retain = instance.optBoolean("retain", false),
+                    )
+                    "MQTT Broker 已受理测试消息！"
+                }
                 ForwardingChannels.EMAIL -> {
                     val port = instance.optInt("port", 465)
                     val security = instance.optInt(
@@ -768,26 +789,15 @@ object ChannelTestSender {
         res
     }
 
-    private fun postJson(urlString: String, payload: JSONObject, headers: Map<String, String> = emptyMap()): JSONObject {
-        val url = URL(urlString)
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 8000
-            readTimeout = 8000
-            doOutput = true
-            setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            setRequestProperty("Accept", "application/json")
-            headers.forEach { (k, v) -> setRequestProperty(k, v) }
-        }
-        return conn.withDisconnect {
-            outputStream.bufferedWriter(StandardCharsets.UTF_8).use { it.write(payload.toString()) }
-            val code = responseCode
-            val stream = if (code in 200..299) inputStream else errorStream
-            val response = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
-            check(code in 200..299) { "HTTP $code: ${response.take(200)}" }
-            runCatching { JSONObject(response) }.getOrElse { JSONObject().put("_httpStatus", code).put("raw", response) }
-        }
-    }
+    private fun postJson(urlString: String, payload: JSONObject, headers: Map<String, String> = emptyMap()): JSONObject =
+        ForwardingHttpClient.requestJson(
+            url = urlString,
+            method = "POST",
+            payload = payload,
+            headers = headers,
+            connectTimeoutMs = 8_000,
+            readTimeoutMs = 8_000,
+        )
 
     private fun parseCustomHeaders(raw: String): Map<String, String> {
         if (raw.isBlank()) return emptyMap()
@@ -873,25 +883,23 @@ object ChannelTestSender {
         val requestUrl = if (method == "GET" && body.isNotBlank()) {
             WebhookRequestUrl.appendQuery(renderedBaseUrl, body)
         } else renderedBaseUrl
-        val conn = URL(requestUrl).openConnection() as HttpURLConnection
-        conn.withDisconnect {
-            requestMethod = method
-            connectTimeout = 8000
-            readTimeout = 8000
-            setRequestProperty("Accept", "application/json, text/plain, */*")
-            parseCustomHeaders(headersValue).forEach { (name, value) -> setRequestProperty(name, value) }
-            if (method != "GET") {
-                doOutput = true
-                if (getRequestProperty("Content-Type").isNullOrBlank()) {
-                    setRequestProperty("Content-Type", "$contentType; charset=utf-8")
-                }
-                outputStream.bufferedWriter(StandardCharsets.UTF_8).use { it.write(body) }
-            }
-            val code = responseCode
-            val response = (if (code in 200..299) inputStream else errorStream)
-                ?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
-            successRule.requireAccepted(code, response)
-        }
+        val customHeaders = LinkedHashMap<String, String>()
+        customHeaders["Accept"] = "application/json, text/plain, */*"
+        parseCustomHeaders(headersValue).forEach { (name, value) -> customHeaders[name] = value }
+        val effectiveContentType = customHeaders.entries
+            .firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }
+            ?.value
+            ?: "$contentType; charset=utf-8"
+        val res = ForwardingHttpClient.executeRaw(
+            url = requestUrl,
+            method = method,
+            bodyText = if (method != "GET") body else null,
+            contentType = effectiveContentType,
+            headers = customHeaders,
+            connectTimeoutMs = 8_000,
+            readTimeoutMs = 8_000,
+        )
+        successRule.requireAccepted(res.statusCode, res.body)
     }
 
     private fun sendWebSocketTest(serverUrl: String, token: String, title: String, content: String) {
@@ -916,14 +924,14 @@ object ChannelTestSender {
         val latch = CountDownLatch(1)
         val sent = AtomicBoolean(false)
         val failure = AtomicReference<Throwable?>(null)
-        val client = OkHttpClient.Builder().connectTimeout(8, TimeUnit.SECONDS).build()
+        val client = ForwardingHttpClient.webSocketClient(connectTimeoutSec = 8L, readTimeoutSec = 10L)
         val request = Request.Builder().url(serverUrl).apply {
             if (token.isNotBlank()) {
                 header("Authorization", "Bearer ${token.trim()}")
                 header("X-Token", token.trim())
             }
         }.build()
-        client.newWebSocket(request, object : WebSocketListener() {
+        val ws = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 sent.set(webSocket.send(payload.toString()))
                 webSocket.close(1000, "test sent")
@@ -936,8 +944,7 @@ object ChannelTestSender {
             }
         })
         val completed = latch.await(10, TimeUnit.SECONDS)
-        client.dispatcher.executorService.shutdown()
-        client.connectionPool.evictAll()
+        if (!completed) ws.cancel()
         check(completed) { "WebSocket 连接超时" }
         failure.get()?.let { throw it }
         check(sent.get()) { "WebSocket 测试消息发送失败" }
@@ -950,38 +957,27 @@ object ChannelTestSender {
     ) = SmtpSender.send(host, port, security, user, password, recipientsText, subject, content)
 
     private fun postText(urlString: String, body: String, headers: Map<String, String> = emptyMap()) {
-        val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 8000
-            readTimeout = 8000
-            doOutput = true
-            setRequestProperty("Content-Type", "text/plain; charset=utf-8")
-            setRequestProperty("Accept", "application/json")
-            headers.forEach { (key, value) -> setRequestProperty(key, value) }
-        }
-        conn.withDisconnect {
-            outputStream.bufferedWriter(StandardCharsets.UTF_8).use { it.write(body) }
-            val code = responseCode
-            val response = (if (code in 200..299) inputStream else errorStream)
-                ?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
-            check(code in 200..299) { "ntfy HTTP $code: ${response.take(200)}" }
-        }
+        val merged = LinkedHashMap<String, String>()
+        merged["Accept"] = "application/json"
+        headers.forEach { (k, v) -> merged[k] = v }
+        val res = ForwardingHttpClient.executeRaw(
+            url = urlString,
+            method = "POST",
+            bodyText = body,
+            contentType = "text/plain; charset=utf-8",
+            headers = merged,
+            connectTimeoutMs = 8_000,
+            readTimeoutMs = 8_000,
+        )
+        check(res.statusCode in 200..299) { "ntfy HTTP ${res.statusCode}: ${res.body.take(200)}" }
     }
 
-    private fun getJson(urlString: String): JSONObject {
-        val url = URL(urlString)
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 8000
-            readTimeout = 8000
-            setRequestProperty("Accept", "application/json")
-        }
-        return conn.withDisconnect {
-            val code = responseCode
-            val stream = if (code in 200..299) inputStream else errorStream
-            val response = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
-            check(code in 200..299) { "HTTP $code: ${response.take(200)}" }
-            runCatching { JSONObject(response) }.getOrElse { JSONObject().put("_httpStatus", code).put("raw", response) }
-        }
-    }
+    private fun getJson(urlString: String): JSONObject =
+        ForwardingHttpClient.requestJson(
+            url = urlString,
+            method = "GET",
+            payload = null,
+            connectTimeoutMs = 8_000,
+            readTimeoutMs = 8_000,
+        )
 }

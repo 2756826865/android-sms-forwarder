@@ -253,6 +253,21 @@ class Config(context: Context) : BaseConfig(context) {
         get() = prefs.getBoolean(ENABLE_LOW_BATTERY_REMINDER, false)
         set(value) = prefs.edit().putBoolean(ENABLE_LOW_BATTERY_REMINDER, value).apply()
 
+    /** 外接电源断开 3 分钟告警与恢复供电提醒（默认关闭）。 */
+    var enablePowerDisconnectReminder: Boolean
+        get() = prefs.getBoolean("enable_power_disconnect_reminder", false)
+        set(value) = prefs.edit().putBoolean("enable_power_disconnect_reminder", value).apply()
+
+    /** SIM 卡掉卡或持续无服务 5 分钟告警（默认关闭，忽略空卡槽与飞行模式）。 */
+    var enableSimHealthAlert: Boolean
+        get() = prefs.getBoolean("enable_sim_health_alert", false)
+        set(value) = prefs.edit().putBoolean("enable_sim_health_alert", value).apply()
+
+    /** 过期已转发验证码短信自动移入回收站/清理天数（0 表示关闭，可选 7 / 15 / 30 天）。 */
+    var autoCleanExpiredOtpDays: Int
+        get() = prefs.getInt("auto_clean_expired_otp_days", 0).coerceIn(0, 90)
+        set(value) = prefs.edit().putInt("auto_clean_expired_otp_days", value.coerceIn(0, 90)).apply()
+
     var lowBatteryThreshold: Int
         get() = prefs.getInt(LOW_BATTERY_THRESHOLD, 15).coerceIn(5, 50)
         set(value) = prefs.edit().putInt(LOW_BATTERY_THRESHOLD, value.coerceIn(5, 50)).apply()
@@ -288,6 +303,16 @@ class Config(context: Context) : BaseConfig(context) {
     fun clearLowBatteryInstanceSelection() {
         prefs.edit().remove("low_battery_channel_instance_ids").apply()
     }
+
+    /** 用户手动关闭首页小米「通知类短信」横幅后持久化记住，不再随切换页面或重启反复弹出。 */
+    var dismissMiuiNotificationSmsBanner: Boolean
+        get() = prefs.getBoolean("dismiss_miui_notification_sms_banner", false)
+        set(value) = prefs.edit().putBoolean("dismiss_miui_notification_sms_banner", value).apply()
+
+    /** 小米经典主页首次引导通知类短信权限标记，防止每次冷启动重复调用 requestPermissions。 */
+    var miuiNotificationSmsPromptedOnce: Boolean
+        get() = prefs.getBoolean("miui_notification_sms_prompted_once", false)
+        set(value) = prefs.edit().putBoolean("miui_notification_sms_prompted_once", value).apply()
 
     var shadowOperationTrackingEnabled: Boolean
         get() = prefs.getBoolean("shadow_operation_tracking_enabled", true)

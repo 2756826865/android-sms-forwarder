@@ -185,6 +185,14 @@
                 android:text="@string/forwarding_rules_item_enabled"
                 android:textColor="@color/miui_primary_text" />
 
+            <com.google.android.material.switchmaterial.SwitchMaterial
+                android:id="@+id/rule_item_stop_on_match"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:text="命中此规则后停止继续匹配后续低优先级规则"
+                android:textColor="@color/miui_primary_text" />
+
             <TextView
                 style="@style/SmsChannelFieldLabel"
                 android:text="@string/forwarding_rules_match_mode" />

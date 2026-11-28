@@ -59,6 +59,7 @@ data class ForwardingChannelInstance(
         ForwardingChannels.GOTIFY -> optString("serverUrl").isNotBlank() && optString("token").isNotBlank()
         ForwardingChannels.NTFY -> optString("topic").isNotBlank()
         ForwardingChannels.SERVERCHAN3 -> optString("sendKey").isNotBlank()
+        ForwardingChannels.MQTT -> optString("brokerUrl").isNotBlank() && optString("topic").isNotBlank()
         else -> false
     }
 
