@@ -78,11 +78,16 @@
 -assumenosideeffects class org.fossify.commons.compose.extensions.ComposeActivityExtensionsKt {
     public static final void FakeVersionCheck(androidx.compose.runtime.Composer, int);
 }
-# 飞书官方长连接 SDK 使用 Gson 反射解析事件模型；保留注解与事件模型字段，
-# 避免 release 混淆后连接正常但消息体被解析为空。
+# 飞书官方长连接 SDK 使用 Gson 反射解析事件模型；仅精准保留收消息长连接事件闭包与握手模型，
+# 允许 R8 裁剪掉上千个未使用的飞书群管理/审批/文档 REST 模型以缩减安装包体积。
 -keepattributes Signature,*Annotation*
 -keep class com.lark.oapi.event.model.** { *; }
--keep class com.lark.oapi.service.im.v1.model.** { *; }
+-keep class com.lark.oapi.service.im.v1.model.P2MessageReceiveV1* { *; }
+-keep class com.lark.oapi.service.im.v1.model.EventMessage* { *; }
+-keep class com.lark.oapi.service.im.v1.model.EventSender* { *; }
+-keep class com.lark.oapi.service.im.v1.model.MentionEvent* { *; }
+-keep class com.lark.oapi.service.im.v1.model.UserId* { *; }
+-keep class com.lark.oapi.service.im.v1.model.LarkAgentContext* { *; }
 -keep class com.lark.oapi.ws.model.** { *; }
 -keep class com.lark.oapi.core.response.** { *; }
 
