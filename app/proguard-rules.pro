@@ -94,3 +94,9 @@
     public <init>(android.content.Context, androidx.work.WorkerParameters);
 }
 
+# org.fossify:mmslib 内置了旧版 android.net.(LinkProperties|LinkAddress|RouteInfo|ProxyProperties) 同名类；
+# 严禁 R8 将其重命名混淆，避免与系统 framework android.net.* 签名冲突引发 ART VerifyError。
+-dontwarn android.net.**
+-keep class android.net.** { *; }
+
+

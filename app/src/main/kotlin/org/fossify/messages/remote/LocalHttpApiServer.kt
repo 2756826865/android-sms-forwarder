@@ -4,7 +4,6 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
-import android.net.LinkProperties
 import android.net.NetworkCapabilities
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -165,24 +164,42 @@ object LocalHttpApiServer {
             name.startsWith("ims")
     }
 
-    private fun linkPropertiesMatch(lp: LinkProperties, targetAddr: InetAddress, ifaceName: String): Boolean {
-        val lpIface = lp.interfaceName?.trim().orEmpty()
-        if (lpIface.isNotEmpty() && (
-                (ifaceName.isNotEmpty() && lpIface.equals(ifaceName, ignoreCase = true)) ||
-                    (isCellularInterfaceName(lpIface) && lp.linkAddresses.any { unwrapIpv4Mapped(it.address) == targetAddr })
-                )
-        ) {
-            return true
+    /**
+     * Avoid static references to [android.net.LinkProperties] / [android.net.LinkAddress] in DEX
+     * method signatures because `org.fossify:mmslib` bundles legacy Android 4.x stubs of those
+     * classes that R8 otherwise treats as program classes, triggering ART `VerifyError` in release builds.
+     */
+    private fun linkPropertiesMatchReflective(lp: Any, targetAddr: InetAddress, ifaceName: String): Boolean {
+        val lpClass = lp.javaClass
+        val lpIface = runCatching {
+            (lpClass.getMethod("getInterfaceName").invoke(lp) as? String)?.trim().orEmpty()
+        }.getOrDefault("")
+
+        fun extractLinkAddresses(): List<InetAddress> = runCatching {
+            val rawAddrs = lpClass.getMethod("getLinkAddresses").invoke(lp) as? Iterable<*> ?: return@runCatching emptyList()
+            rawAddrs.mapNotNull { linkAddr ->
+                if (linkAddr == null) null
+                else (linkAddr.javaClass.getMethod("getAddress").invoke(linkAddr) as? InetAddress)?.let(::unwrapIpv4Mapped)
+            }
+        }.getOrDefault(emptyList())
+
+        if (lpIface.isNotEmpty()) {
+            if (ifaceName.isNotEmpty() && lpIface.equals(ifaceName, ignoreCase = true)) {
+                return true
+            }
+            if (isCellularInterfaceName(lpIface) && extractLinkAddresses().any { it == targetAddr }) {
+                return true
+            }
         }
-        if (lp.linkAddresses.any { unwrapIpv4Mapped(it.address) == targetAddr }) {
+        if (extractLinkAddresses().any { it == targetAddr }) {
             return true
         }
         val stacked = runCatching {
-            (lp.javaClass.getMethod("getStackedLinks").invoke(lp) as? Iterable<*>)
-                ?.filterIsInstance<LinkProperties>()
+            (lpClass.getMethod("getStackedLinks").invoke(lp) as? Iterable<*>)
+                ?.filterNotNull()
                 .orEmpty()
         }.getOrDefault(emptyList())
-        return stacked.any { linkPropertiesMatch(it, targetAddr, ifaceName) }
+        return stacked.any { linkPropertiesMatchReflective(it, targetAddr, ifaceName) }
     }
 
     private fun isCellularLocalInterface(context: Context?, localAddr: InetAddress?): Boolean {
@@ -197,13 +214,16 @@ object LocalHttpApiServer {
 
         val cm = runCatching { context?.getSystemService(ConnectivityManager::class.java) }.getOrNull()
         if (cm != null) {
+            val getLpMethod = runCatching {
+                ConnectivityManager::class.java.getMethod("getLinkProperties", android.net.Network::class.java)
+            }.getOrNull()
             val isCellularTransport = runCatching {
                 @Suppress("DEPRECATION")
                 cm.allNetworks.any { net ->
                     val caps = cm.getNetworkCapabilities(net) ?: return@any false
                     if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return@any false
-                    val lp = cm.getLinkProperties(net) ?: return@any false
-                    linkPropertiesMatch(lp, normalizedAddr, ifaceName)
+                    val lp = getLpMethod?.invoke(cm, net) ?: return@any false
+                    linkPropertiesMatchReflective(lp, normalizedAddr, ifaceName)
                 }
             }.getOrDefault(false)
             if (isCellularTransport) return true
