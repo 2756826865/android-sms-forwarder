@@ -269,7 +269,7 @@ class SmsIngressDeliveryTest {
                                 evidence TEXT NOT NULL,observed_at INTEGER NOT NULL,received_at INTEGER NOT NULL,payload TEXT,
                                 provider_attempted INTEGER NOT NULL DEFAULT 0,provider_id INTEGER NOT NULL DEFAULT -1,
                                 done INTEGER NOT NULL DEFAULT 0,reason TEXT NOT NULL DEFAULT '',routing_digest TEXT NOT NULL DEFAULT '',
-                                sim_snapshot TEXT,notification_claimed INTEGER NOT NULL DEFAULT 0)
+                                sim_snapshot TEXT)
                 """
                     .trimIndent()
             )
@@ -283,12 +283,21 @@ class SmsIngressDeliveryTest {
             db.execSQL(
                 "CREATE TABLE ingress_timing(event_key TEXT NOT NULL,phase TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(event_key,phase))"
             )
+            db.execSQL(
+                """INSERT INTO ingress_journal(event_key,pdu_hash,raw_sub,confirmed_sub,slot,evidence,observed_at,received_at)
+                    VALUES('legacy-event','legacy-hash',1,1,0,'test',10,10)""".trimIndent(),
+            )
             db.version = 5
         }
         val helper = SmsIngressDatabase.get(context)
         try {
             val db = helper.writableDatabase
-            assertEquals(7, db.version)
+            assertEquals(8, db.version)
+            db.rawQuery("SELECT pdu_hash,notification_claimed FROM ingress_journal WHERE event_key='legacy-event'", null).use {
+                assertTrue(it.moveToFirst())
+                assertEquals("legacy-hash", it.getString(0))
+                assertEquals(0, it.getInt(1))
+            }
             db.rawQuery(
                     "SELECT snapshot,created_at FROM ingress_execution_sim WHERE request_id='request'",
                     null,
