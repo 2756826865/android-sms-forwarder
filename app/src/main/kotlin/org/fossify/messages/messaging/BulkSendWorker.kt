@@ -127,7 +127,7 @@ class BulkSendWorker(
         }
 
         fun enqueue(context: Context, body: String, subId: Int, numbers: List<String>) {
-            if (body.isBlank() || numbers.isEmpty()) return
+            require(body.isNotBlank() && numbers.isNotEmpty())
             val appCtx = context.applicationContext
             val batchId = UUID.randomUUID().toString()
             val file = batchFile(appCtx, batchId)
@@ -137,7 +137,7 @@ class BulkSendWorker(
                 .put("numbers", JSONArray(numbers))
                 .put("nextIndex", 0)
                 .put("failedCount", 0)
-            file.writeText(payload.toString(), Charsets.UTF_8)
+
 
             val request = OneTimeWorkRequestBuilder<BulkSendWorker>()
                 .setInputData(
@@ -148,7 +148,16 @@ class BulkSendWorker(
                 )
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                 .build()
-            WorkManager.getInstance(appCtx).enqueue(request)
+            try {
+                file.writeText(payload.toString(), Charsets.UTF_8)
+                WorkManager.getInstance(appCtx).enqueue(request).result.get()
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw e
+            } catch (e: Exception) {
+                file.delete()
+                throw e
+            }
         }
     }
 }

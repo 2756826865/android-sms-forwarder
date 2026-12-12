@@ -82,6 +82,7 @@ import org.fossify.messages.models.SIMCard
 import java.util.Locale
 
 class NewConversationActivity : SimpleActivity() {
+    private var submittingBatch = false
     private var requiresSimReselection = false
     private var simChangeListener: android.telephony.SubscriptionManager.OnSubscriptionsChangedListener? = null
 
@@ -522,9 +523,20 @@ class NewConversationActivity : SimpleActivity() {
                         }
                     }
                 } else {
-                    BulkSendWorker.enqueue(applicationContext, body, subId, recipients)
-                    toast(R.string.new_message_queued)
-                    finish()
+                    if (submittingBatch) return
+                    submittingBatch = true
+                    val numbers = recipients
+                    ensureBackgroundThread {
+                        val result = runCatching { BulkSendWorker.enqueue(applicationContext, body, subId, numbers) }
+                        runOnUiThread {
+                            submittingBatch = false
+                            if (isFinishing || isDestroyed) return@runOnUiThread
+                            result.onSuccess {
+                                toast(R.string.new_message_queued)
+                                finish()
+                            }.onFailure { showErrorToast(it as? Exception ?: RuntimeException(it)) }
+                        }
+                    }
                 }
             }
         }

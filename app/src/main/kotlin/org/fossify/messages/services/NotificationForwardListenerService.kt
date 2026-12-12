@@ -1,5 +1,6 @@
 package org.fossify.messages.services
 
+import org.fossify.messages.extensions.messagesDB
 import android.app.Notification
 import android.content.ComponentName
 import android.content.Context
@@ -32,6 +33,12 @@ import java.util.concurrent.ConcurrentHashMap
  * 5. 异步投递给 MultiChannelForwardWorker，不阻塞系统通知总线。
  */
 class NotificationForwardListenerService : NotificationListenerService() {
+
+    private fun receiptExpiry(value: Any?): Long = when (value) {
+        is Long -> value
+        is String -> value.substringBefore(':').toLongOrNull() ?: 0L
+        else -> 0L
+    }
 
     private fun acceptSms(config: NotificationForwardConfig, source: String) =
         config.enabled && (config.saveSystemSms || config.forwardSystemSms) &&
@@ -162,7 +169,9 @@ class NotificationForwardListenerService : NotificationListenerService() {
                 }
                 val savedKey = "saved:$deduplicateKey"
                 val forwardedKey = "forwarded:$deduplicateKey"
-                val save = config.saveSystemSms && (completed?.getLong(savedKey, 0L) ?: 0L) <= now
+                val savedReceipt = completed?.all?.get(savedKey)
+                val savedUntil = receiptExpiry(savedReceipt)
+                val save = config.saveSystemSms && savedUntil <= now
                 val localResult = if (!save) null else runCatching {
                     IncomingSmsService.ensureLocalFallbackSmsPersisted(
                         context = appContext,
@@ -185,15 +194,22 @@ class NotificationForwardListenerService : NotificationListenerService() {
                 if (shouldForward && (completed?.getLong(forwardedKey, 0L) ?: 0L) <= now) {
                     SmsNotificationStats.FORWARD_CHECK.record()
                     handled = runCatching {
+                        val savedId = (savedReceipt as? String)?.substringAfter(':')?.toLongOrNull()
+                        val stored = if (localResult == null && savedUntil > now && savedId != null)
+                            appContext.messagesDB.getMessageWithKey(savedId, false) else null
+                        if (savedId != null && savedUntil > now && localResult == null && stored == null) {
+                            // The draft row may have been reconciled or removed. Avoid routing with a guessed identity.
+                            return@runCatching false
+                        }
                         IncomingSmsService.forwardFromNotificationFallback(
                             context = appContext,
-                            rawSender = localResult?.resolvedAddress?.ifBlank { senderCandidate } ?: senderCandidate,
+                            rawSender = (localResult?.resolvedAddress ?: stored?.senderPhoneNumber).orEmpty().ifBlank { senderCandidate },
                             body = text,
                             receivedAt = timestamp ?: now,
-                            subscriptionId = localResult?.subscriptionId?.takeIf { it >= 0 } ?: resolvedSubId,
+                            subscriptionId = (localResult?.subscriptionId ?: stored?.subscriptionId)?.takeIf { it >= 0 } ?: resolvedSubId,
                             dedupeNowMs = now,
-                            providerMessageId = localResult?.providerMessageId ?: -1L,
-                            threadId = localResult?.threadId ?: 0L,
+                            providerMessageId = localResult?.providerMessageId ?: stored?.id?.takeIf { it in 1L until IncomingSmsService.SYNTHETIC_MESSAGE_BASE } ?: -1L,
+                            threadId = localResult?.threadId ?: stored?.threadId ?: 0L,
                         )
                     }.onFailure { Log.w(TAG, "notification sms forward fallback failed: ${it.javaClass.simpleName}") }.getOrDefault(false)
                 }
@@ -202,12 +218,12 @@ class NotificationForwardListenerService : NotificationListenerService() {
                     val edit = completed.edit()
                     val entries = completed.all
                     if (entries.size >= 512) {
-                        entries.entries.sortedBy { it.value as? Long ?: 0L }.take(entries.size - 480)
+                        entries.entries.sortedBy { receiptExpiry(it.value) }.take(entries.size - 480)
                             .forEach { edit.remove(it.key) }
                     }
                     if (handled) edit.putLong(forwardedKey, now + window)
                     if (localResult?.write in setOf(LocalWrite.INSERTED, LocalWrite.EXISTING)) {
-                        edit.putLong(savedKey, now + window)
+                        edit.putString(savedKey, "${now + window}:${localResult?.localMessageId}")
                     }
                     edit.apply()
                 }

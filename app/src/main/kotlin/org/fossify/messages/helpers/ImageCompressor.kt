@@ -37,12 +37,18 @@ class ImageCompressor(private val context: Context) {
         ensureBackgroundThread {
             try {
                 val fileSize = context.getFileSizeFromUri(uri)
-                if (fileSize > compressSize) {
+                if (fileSize <= 0L || fileSize > compressSize) {
                     val mimeType = contentResolver.getType(uri)!!
                     if (mimeType.isImageMimeType()) {
                         var imageFile = File.createTempFile("mms-", mimeType.getExtensionFromMimeType(), outputDirectory)
                         requireNotNull(contentResolver.openInputStream(uri)).use { input ->
                             imageFile.outputStream().use { output -> input.copyTo(output) }
+                        }
+                        val actualSize = imageFile.length()
+                        require(actualSize > 0L)
+                        if (actualSize <= compressSize) {
+                            callback.invoke(context.getMyFileUri(imageFile))
+                            return@ensureBackgroundThread
                         }
                         val bitmap = loadBitmap(imageFile)
                         val format = if (lossy) {
@@ -52,7 +58,7 @@ class ImageCompressor(private val context: Context) {
                         }
 
                         // This quality approximation mostly works for smaller images but will fail with larger images.
-                        val compressionRatio = compressSize / fileSize.toDouble()
+                        val compressionRatio = compressSize / actualSize.toDouble()
                         val quality = maxOf((compressionRatio * 100).roundToInt(), minQuality)
                         imageFile = overWrite(imageFile, bitmap, format = format, quality = quality)
 
@@ -79,7 +85,12 @@ class ImageCompressor(private val context: Context) {
                             }
                         }
 
-                        callback.invoke(context.getMyFileUri(imageFile))
+                        if (imageFile.length() in 1L..compressSize) {
+                            callback.invoke(context.getMyFileUri(imageFile))
+                        } else {
+                            imageFile.delete()
+                            callback.invoke(null)
+                        }
                     } else {
                         callback.invoke(null)
                     }

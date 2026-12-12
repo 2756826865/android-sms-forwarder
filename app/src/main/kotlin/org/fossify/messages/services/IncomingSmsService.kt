@@ -1531,6 +1531,7 @@ open class IncomingSmsService : Service() {
             val providerMessageId: Long,
             val threadId: Long,
             val subscriptionId: Int,
+            val localMessageId: Long = providerMessageId,
         )
 
         private data class CrossPathToken(
@@ -2108,6 +2109,7 @@ open class IncomingSmsService : Service() {
                 if (outcome == LocalWrite.FAILED) Log.w(TAG, "local fallback write failed")
                 return LocalFallbackSmsResult(
                     write = outcome,
+                    localMessageId = messageId,
                     resolvedAddress = effectiveAddress,
                     providerMessageId = -1L,
                     threadId = threadId,

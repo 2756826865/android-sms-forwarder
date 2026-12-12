@@ -9,6 +9,7 @@ import androidx.core.view.isVisible
 import androidx.core.content.ContextCompat
 import org.fossify.commons.dialogs.ConfirmationDialog
 import org.fossify.commons.extensions.onTextChangeListener
+import org.fossify.commons.extensions.showErrorToast
 import org.fossify.commons.extensions.toast
 import org.fossify.commons.extensions.value
 import org.fossify.commons.extensions.viewBinding
@@ -28,6 +29,7 @@ import android.net.Uri
 import androidx.activity.result.contract.ActivityResultContracts
 
 class BulkSendActivity : SimpleActivity() {
+    private var submittingBatch = false
     private val binding by viewBinding(ActivityBulkSendBinding::inflate)
     private val allRecipients = ArrayList<BulkRecipient>()
     private val selectedNumbers = linkedSetOf<String>()
@@ -339,9 +341,20 @@ class BulkSendActivity : SimpleActivity() {
                 ) {
                     val selectedSim = simOptions.getOrNull(binding.bulkSendSim.selectedItemPosition)
                     val subId = selectedSim?.subscriptionId ?: SubscriptionManager.INVALID_SUBSCRIPTION_ID
-                    BulkSendWorker.enqueue(applicationContext, body, subId, selectedNumbers.toList())
-                    toast(getString(R.string.bulk_send_started, selectedNumbers.size))
-                    finish()
+                    if (submittingBatch) return@ConfirmationDialog
+                    submittingBatch = true
+                    val numbers = selectedNumbers.toList()
+                    ensureBackgroundThread {
+                        val result = runCatching { BulkSendWorker.enqueue(applicationContext, body, subId, numbers) }
+                        runOnUiThread {
+                            submittingBatch = false
+                            if (isFinishing || isDestroyed) return@runOnUiThread
+                            result.onSuccess {
+                                toast(getString(R.string.bulk_send_started, numbers.size))
+                                finish()
+                            }.onFailure { showErrorToast(it as? Exception ?: RuntimeException(it)) }
+                        }
+                    }
                 }
             }
         }

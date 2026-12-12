@@ -95,7 +95,10 @@ class AttachmentsAdapter(
         }
     }
 
+    private val compressions = mutableMapOf<String, Any>()
+
     fun clear() {
+        compressions.clear()
         attachments.clear()
         submitList(emptyList())
         recyclerView.onGlobalLayout {
@@ -104,12 +107,14 @@ class AttachmentsAdapter(
     }
 
     fun addAttachment(attachment: AttachmentSelection) {
+        compressions.remove(attachment.id)
         attachments.removeAll { AttachmentSelection.areItemsTheSame(it, attachment) }
         attachments.add(attachment)
         submitList(attachments.toList())
     }
 
     private fun removeAttachment(attachment: AttachmentSelection) {
+        compressions.remove(attachment.id)
         attachments.removeAll { AttachmentSelection.areItemsTheSame(it, attachment) }
         if (attachments.isEmpty()) {
             clear()
@@ -138,12 +143,17 @@ class AttachmentsAdapter(
                 thumbnail.beGone()
                 compressionProgress.beVisible()
 
+                if (attachments.none { it === attachment } || attachment.id in compressions) return
+                val job = Any()
+                compressions[attachment.id] = job
                 imageCompressor.compressImage(attachment.uri, config.mmsFileSizeLimit) { compressedUri ->
                     activity.runOnUiThread {
+                        if (compressions[attachment.id] !== job) return@runOnUiThread
+                        compressions.remove(attachment.id)
+                        if (attachments.none { it === attachment }) return@runOnUiThread
                         when (compressedUri) {
                             attachment.uri -> {
-                                attachments.find { it.uri == attachment.uri }?.isPending = false
-                                loadMediaPreview(this, attachment)
+                                addAttachment(attachment.copy(isPending = false))
                             }
 
                             null -> {
