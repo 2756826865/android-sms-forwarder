@@ -1,0 +1,42 @@
+name: Android 15 SMS QA (isolated)
+on:
+  push:
+    branches: [qa/dot-sms-1404-a687fa8]
+permissions:
+  contents: read
+jobs:
+  emulator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Install debug app and run Android 15 regressions
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          ram-size: 2048M
+          disable-animations: true
+          script: bash ./gradlew :app:connectedCoreDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=org.fossify.messages.messaging.SmsPrivacyReceiptTest,org.fossify.messages.messaging.SmsIngressDeliveryTest,org.fossify.messages.messaging.SmsRecoveryScanStateTest,org.fossify.messages.compatibility.OEMCompatibilityTest
+      - name: Upload test reports only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android15-test-results
+          path: |
+            app/build/reports/androidTests/**
+            app/build/outputs/androidTest-results/**
+          if-no-files-found: ignore
