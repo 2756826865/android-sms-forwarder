@@ -29,6 +29,7 @@ import org.fossify.commons.extensions.getBlockedNumbers
 import org.fossify.commons.extensions.getIntValue
 import org.fossify.commons.extensions.getIntValueOr
 import org.fossify.commons.extensions.getLongValue
+import org.fossify.messages.services.reconcileNewInboxRows
 import org.fossify.messages.extensions.getOptionalPrivateContactsCursor as getMyContactsCursor
 import org.fossify.commons.extensions.getStringValue
 import org.fossify.commons.extensions.hasPermission
@@ -1573,6 +1574,7 @@ fun Context.syncThreadToLocal(
             "recovery_snapshot_superseded"
         }
         if (revision == org.fossify.messages.helpers.ConversationRefreshRevision.current()) {
+            reconcileNewInboxRows(providerMessages)
             providerMessages.chunked(100).forEach { batch -> messagesDB.insertMessages(*batch.toTypedArray()) }
         }
     }

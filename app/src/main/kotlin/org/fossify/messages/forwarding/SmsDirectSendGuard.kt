@@ -72,7 +72,9 @@ internal object SmsDirectSendGuard {
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
         records.filter { it.first.isNotBlank() }.forEach {
-            ForwardingHistoryStore(context).recordSmsResult(it.first, it.second)
+            val history = ForwardingHistoryStore(context)
+            history.recordSmsResult(it.first, it.second)
+            if (it.second) SmsReadBatch.afterSuccess(context, history.record(it.first))
         }
     }
 

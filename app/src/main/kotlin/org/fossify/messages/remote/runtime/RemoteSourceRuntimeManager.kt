@@ -455,6 +455,8 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
                         username = instance.optString("username"),
                         password = instance.optString("password"),
                         qos = instance.optInt("qos", 1),
+                        // Only no default route counts as offline; unvalidated LAN brokers still work.
+                        isOffline = networkMonitor::isOffline,
                     )
                     val handle = RuntimeHandle.Mqtt(instance.id, fingerprint, client)
                     runningHandles[instance.id] = handle

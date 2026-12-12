@@ -67,6 +67,7 @@ fun ColorPaletteScreenMiuix(
 internal fun AestheticAppearanceScreen(
     onBack: () -> Unit,
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     val uiState = LocalAppearance.current
     val update = LocalSetAppearance.current
     val isDark = LocalGatewayDark.current
@@ -201,7 +202,7 @@ internal fun AestheticAppearanceScreen(
                                         text = "主按钮",
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.Bold,
-                                        color = Color.White,
+                                        color = colors.onPrimary,
                                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                                     )
                                 }
@@ -346,7 +347,7 @@ internal fun AestheticAppearanceScreen(
                                                 Icon(
                                                     imageVector = Icons.Rounded.Check,
                                                     contentDescription = null,
-                                                    tint = Color.White,
+                                                    tint = contrastForeground(swatchColor),
                                                     modifier = Modifier.size(15.dp)
                                                 )
                                             }
@@ -408,8 +409,13 @@ internal fun AestheticAppearanceScreen(
                                 color = primary
                             )
                         }
-                        TextButton(onClick = { update(Appearance()) }) {
-                            Text("恢复默认推荐", fontSize = 12.sp, color = secondaryText)
+                        TextButton(onClick = {
+                            val defaults = uiState.resetPalette()
+                            update(defaults)
+                            hexInput = "%06X".format(defaults.keyColor and 0xFFFFFF)
+                            android.widget.Toast.makeText(context, "已恢复默认配色，其他外观设置不变", android.widget.Toast.LENGTH_SHORT).show()
+                        }) {
+                            Text("恢复默认配色", fontSize = 12.sp, color = secondaryText)
                         }
                     }
 
@@ -433,6 +439,7 @@ internal fun AestheticAppearanceScreen(
                                 onClick = {
                                     parsedHex?.let {
                                         update(uiState.copy(keyColor = it or 0xFF000000.toInt(), dynamic = false))
+                                        android.widget.Toast.makeText(context, "配色已应用，显示时会自动调整对比度", android.widget.Toast.LENGTH_SHORT).show()
                                     }
                                 },
                                 shape = RoundedCornerShape(14.dp),
@@ -553,7 +560,7 @@ private fun ThemeToggleRow(
             checked = checked,
             onCheckedChange = onCheckedChange,
             colors = SwitchDefaults.colors(
-                checkedThumbColor = Color.White,
+                checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
                 checkedTrackColor = primary
             )
         )

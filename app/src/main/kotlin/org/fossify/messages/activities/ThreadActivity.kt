@@ -145,7 +145,7 @@ import org.fossify.messages.extensions.isGifMimeType
 import org.fossify.messages.extensions.isImageMimeType
 import org.fossify.messages.extensions.launchConversationDetails
 import org.fossify.messages.extensions.getMessagesDB
-import org.fossify.messages.services.matchesLocalSms
+import org.fossify.messages.services.reconcileNewInboxRows
 import org.fossify.messages.extensions.markMessageRead
 import org.fossify.messages.extensions.markThreadMessagesRead
 import org.fossify.messages.extensions.moveConversationToRecycleBin
@@ -610,7 +610,7 @@ class ThreadActivity : SimpleActivity() {
                                 msg
                             }
                         }
-                        runCatching { conversationsDB.deleteThreadId(oldSynThreadId) }
+                        removeEmptySyntheticThread(oldSynThreadId)
                     }
                 }
                 val providerMessages = try {
@@ -620,14 +620,11 @@ class ThreadActivity : SimpleActivity() {
                     ArrayList()
                 }
                 val realProviderMsgs = providerMessages.filter { it.id < synBase }
-                val reconciledReals = mutableListOf<Message>()
-                val remainingCached = messages.filter { cached ->
-                    if (cached.id < synBase) return@filter true
-                    val matchedReal = reconcileLocalSms(cached, realProviderMsgs, synBase)
-                    if (matchedReal != null) reconciledReals.add(matchedReal)
-                    matchedReal == null
-                }
-                if (reconciledReals.isNotEmpty() && threadId in 1L until synThreadBase) {
+                val paired = if (messages.any { !it.isMMS && !it.isScheduled && it.id >= synBase }) {
+                    reconcileLocalSms(realProviderMsgs)
+                } else emptyMap()
+                val remainingCached = currentCachedRows(messages, paired)
+                if (paired.isNotEmpty() && threadId in 1L until synThreadBase) {
                     runCatching { syncThreadToLocal(threadId, address = number.orEmpty()) }
                 }
                 messages = (remainingCached + providerMessages)
@@ -2312,7 +2309,7 @@ class ThreadActivity : SimpleActivity() {
             ) {
                 val oldSynThreadId = threadId
                 threadId = resolvedThreadId
-                runCatching { conversationsDB.deleteThreadId(oldSynThreadId) }
+                removeEmptySyntheticThread(oldSynThreadId)
             }
 
             val localCached = try {
@@ -2325,15 +2322,12 @@ class ThreadActivity : SimpleActivity() {
                 emptyList()
             }
             val realMsgs = newMessages.filter { it.id < synBase }
-            val reconciledRealIds = HashSet<Long>()
-            val activeSynthetics = (messageSnapshot + localCached)
+            val synthetics = (messageSnapshot + localCached)
                 .filter { it.id >= synBase && !it.isScheduled }
-                .distinctBy { it.id }
-                .filter { syn ->
-                    val matchedReal = reconcileLocalSms(syn, realMsgs, synBase)
-                    if (matchedReal != null) reconciledRealIds.add(matchedReal.id)
-                    matchedReal == null
-                }
+                .distinctBy { it.getStableId() }
+            val paired = if (synthetics.isEmpty()) emptyMap() else reconcileLocalSms(realMsgs)
+            val reconciledRealIds = paired.values.map { it.id }.toSet()
+            val activeSynthetics = currentCachedRows(synthetics, paired)
 
             messages = newMessages.apply {
                 addAll(activeSynthetics)
@@ -2365,23 +2359,36 @@ class ThreadActivity : SimpleActivity() {
         }
     }
 
-    private fun reconcileLocalSms(local: Message, provider: List<Message>, base: Long): Message? {
-        val real = provider.singleOrNull { local.matchesLocalSms(it) } ?: return null
-        var paired = false
-        return runCatching {
-            getMessagesDB().runInTransaction {
-                if (messagesDB.getMessageWithKey(real.id, false) != null) return@runInTransaction
-                val candidate = messagesDB.getSyntheticMessagesBetween(base, real.date - 2, real.date + 2)
-                    .singleOrNull { real.matchesLocalSms(it) }
-                if (candidate?.id == local.id) {
-                    if (messagesDB.insertOrIgnore(real) == -1L) return@runInTransaction
-                    messagesDB.deleteByKey(local.id, false)
-                    paired = true
-                }
-            }
-            real.takeIf { paired }
-        }.getOrNull()
+    // A background sync may have consumed a draft after the adapter snapshot but before
+    // this refresh. Do not put the deleted row back on screen from stale memory.
+    private fun currentCachedRows(rows: List<Message>, paired: Map<Long, Message>): List<Message> {
+        val base = org.fossify.messages.services.IncomingSmsService.SYNTHETIC_MESSAGE_BASE
+        val drafts = rows.filter { !it.isMMS && !it.isScheduled && it.id >= base && it.id !in paired }
+            .map { it.id }
+        val present = runCatching {
+            drafts.chunked(400).flatMap { messagesDB.getExistingSmsIds(it) }.toSet()
+        }.getOrElse { drafts.toSet() }
+        return rows.filter { it.isMMS || it.isScheduled || it.id < base || it.id in present }
     }
+
+    private fun removeEmptySyntheticThread(oldThread: Long) {
+        runCatching {
+            getMessagesDB().runInTransaction {
+                if (!messagesDB.hasThreadMessages(oldThread)) conversationsDB.deleteThreadId(oldThread)
+            }
+        }
+    }
+
+    private fun reconcileLocalSms(provider: List<Message>): Map<Long, Message> = runCatching {
+        var paired = emptyMap<Long, Message>()
+        getMessagesDB().runInTransaction {
+            paired = reconcileNewInboxRows(provider)
+            paired.values.forEach { real ->
+                check(messagesDB.insertOrIgnore(real) != -1L) { "provider_sms_already_imported" }
+            }
+        }
+        paired
+    }.getOrDefault(emptyMap())
 
     private fun isMmsMessage(text: String): Boolean {
         val isGroupMms = participants.size > 1 && config.sendGroupMessageMMS

@@ -36,6 +36,7 @@ import org.fossify.messages.forwarding.MultiChannelForwardWorker
 import org.fossify.messages.forwarding.MultiForwardConfig
 import org.fossify.messages.forwarding.PushPlusConfig
 import org.fossify.messages.forwarding.RuleTemplateMode
+import org.fossify.messages.forwarding.SmsReadBatch
 import org.fossify.messages.helpers.ShadowRepository
 import org.fossify.messages.helpers.refreshConversations
 import org.fossify.messages.helpers.refreshMessages
@@ -62,6 +63,14 @@ class SmsRecoveryWorker(
     @Suppress("LongMethod", "CyclomaticComplexMethod", "NestedBlockDepth")
     private suspend fun runScan(): Result {
         val journal = SmsIngressRecovery(applicationContext)
+        val scanState = SmsRecoveryScanState(applicationContext)
+        // Only the delayed coalescing safety net may short-circuit. Never skip a periodic
+        // scan, a newly requested generation, a paged continuation, or a durable backlog.
+        if (inputData.getBoolean(KEY_FOLLOW_UP, false) &&
+            !scanState.hasRequest() && !scanState.hasActivePage() &&
+            !journal.hasPending() && !SmsIngressSpool(applicationContext).hasPending() &&
+            !runCatching { SmsIngressAlerts(applicationContext).hasPending() }.getOrDefault(true)
+        ) return Result.success()
         // Migrate confirmed legacy outcomes before the first history compaction.
         // Unknown/queued attempts without a known request are not safe proof.
         runCatching {
@@ -94,7 +103,6 @@ class SmsRecoveryWorker(
         val prefs = applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val now = System.currentTimeMillis()
         val storedLastChecked = prefs.getLong(KEY_LAST_CHECKED, 0L)
-        val scanState = SmsRecoveryScanState(applicationContext)
         val forcedSince = inputData.getLong(KEY_FORCED_SINCE, 0L)
         val legacyRequest = runAttemptCount == 0 && !inputData.getBoolean("v128_trigger", false)
         if (forcedSince > 0 && storedLastChecked > 0 && legacyRequest)
@@ -126,7 +134,7 @@ class SmsRecoveryWorker(
         // 既有转发记录由上面的任务核对器按原目标处理；这里继续禁止重新匹配规则、整条短信重放。
         // 排队记录只证明已登记，不能证明已送达；无法证明安全的旧任务会标记未知，等待用户核实。
         // 扫描开始时读一次即可：扫描中自己新产生的记录不需要在本次扫描内立刻可见（每行只处理一次）。
-        val forwardedMessageIds by lazy { readForwardedMessageIds() }
+        val forwardedMessageIds by lazy { forwardedWorkIds.mapNotNull(::parseSmsWorkId).toSet() }
         val notifyForwardClaims by lazy { readNotificationForwardClaims(forwardedWorkIds) }
         var repairedAny = false
         val threadIdsToSync = mutableSetOf<Long>()
@@ -262,6 +270,7 @@ class SmsRecoveryWorker(
                     // 这条短信会被本轮扫描当成"新短信"，绕过用户规则直接转发到 TG / Webhook / 邮件。
                     val filteredOut = IncomingSmsService.isFilteredForReceive(applicationContext, address, body)
 
+                    val vetoed = SmsForwardingProof(applicationContext).vetoed(uniqueId, date, filteredOut)
                     if (filteredOut) {
                         // 三路径统一语义：过滤只决定"是否转发/通知"，不决定"是否入库"。
                         // 已在 Room 里的不动；不在的补进本地库（与降级路径一致），否则它会持续以
@@ -274,11 +283,17 @@ class SmsRecoveryWorker(
                                 return@synchronized
                             }
 
+                            // Room repair was scheduled above. A veto is terminal; no need to
+                            // decode history, pair notifications or evaluate rules for this row.
+                            if (vetoed) return@synchronized
+
                             val providerAlreadyForwarded =
                                 uniqueId == "sms-$id" && id in forwardedMessageIds
-                            val ownerAlreadyForwarded = forwardedWorkIds.any {
-                                it == uniqueId || it.startsWith("$uniqueId-")
-                            }
+                            // For provider owners the parsed ID set already answers this in O(1).
+                            // Only non-canonical ingress owners need the more expensive prefix check.
+                            val ownerAlreadyForwarded = uniqueId != "sms-$id" && (
+                                uniqueId in forwardedWorkIds || forwardedWorkIds.any { it.startsWith("$uniqueId-") }
+                            )
                             // Do not auto-send again merely because old history was
                             // compacted. This proof is separate from the message owner.
                             val durableDecision =
@@ -325,14 +340,6 @@ class SmsRecoveryWorker(
                         if (!alreadyLocal) { threadIdsToSync.add(threadId)
                                     repairedAny = true }
                         ShadowRepository.incrementCounter(applicationContext, "RECOVERY_ITEM_SKIPPED")
-                                return@synchronized
-                            }
-
-                            if (org.fossify.messages.forwarding.ForwardingPauseController.isPaused(applicationContext)) {
-                                if (!alreadyLocal && threadId > 0L) {
-                                    threadIdsToSync.add(threadId)
-                                    repairedAny = true
-                                }
                                 return@synchronized
                             }
 
@@ -457,8 +464,11 @@ class SmsRecoveryWorker(
                         if (targets.isNotEmpty()) {
                             // P2-E：与 FULL 路径一致——按规则生成的目标精准投递，并携带规则渲染后的正文
                             // （`bodyAlreadyRendered = true`，避免 Worker 再用默认模板覆盖）。
+                            val readBatch = SmsReadBatch.begin(applicationContext, uniqueId, address, body,
+                                ingress.receivedAt, threadId)
                             targets.forEach { target ->
                                 MultiChannelForwardWorker.enqueueSingle(
+                                    readBatch = readBatch,
                                     originalSim = historicalSim,
                                     context = applicationContext,
                                     sender = address,
@@ -483,6 +493,7 @@ class SmsRecoveryWorker(
                                 )
                             }
                             IncomingSmsService.enqueueStandaloneSmsDirectIfOutOfRuleScope(
+                                readBatch = readBatch,
                                 context = applicationContext,
                                 address = address,
                                 body = body,
@@ -494,6 +505,7 @@ class SmsRecoveryWorker(
                                 originalSim = historicalSim,
                                 rulesConfig = rulesConfig,
                             )
+                            readBatch?.seal()
                         } else {
                             IncomingSmsService.enqueueForwardingFallback(
                                 context = applicationContext, address = address, body = body,
@@ -578,27 +590,6 @@ class SmsRecoveryWorker(
         return if (!continueScan && retryPending) Result.retry() else Result.success()
     }
 
-    /**
-     * 读出"已登记过转发入队"的短信 id 集合（P1-A 判重依据）。
-     *
-     * workId 约定为 `sms-<messageId>`，或其后缀变体 `sms-<messageId>-<instanceId | channel |
-     * ruleId8-actionId8>`——见各处 enqueue 调用点。
-     *
-     * 为什么用 [ForwardingHistoryStore] 而不是另建存储：`MultiChannelForwardWorker.enqueueSingle`
-     * 在**入队时**（不是执行时）就会 `registerQueued(workId = uniqueId)`，所以"历史里存在该前缀
-     * 记录"天然等价于"这条短信已经进过转发队列"，无需新增持久化结构。
-     *
-     * 已知边界：[ForwardingHistoryStore] 保留最近 2000 条完成记录及尚未结束的任务，极老的短信可能查不到记录，
-     * 此时会退化为"再转发一次"。这是刻意的保守偏差——宁可重发，不可漏发。
-     */
-    private fun readForwardedMessageIds(): Set<Long> {
-        return runCatching {
-            ForwardingHistoryStore(applicationContext).admittedWorkIds()
-                .mapNotNull(::parseSmsWorkId)
-                .toSet()
-        }.getOrDefault(emptySet())
-    }
-
     private data class NotifyForwardClaim(
         val rootWorkId: String,
         val sender: String,
@@ -669,9 +660,7 @@ class SmsRecoveryWorker(
     ) {
         runCatching {
             val history = ForwardingHistoryStore(applicationContext)
-            val alreadyMarked = history.admittedWorkIds()
-                .any { it == uniqueId || it.startsWith("$uniqueId-") }
-            if (!alreadyMarked) {
+            if (!history.hasRegisteredSmsTarget(uniqueId)) {
                 history.registerSkipped(
                     workId = uniqueId,
                     channel = "system",
@@ -703,6 +692,7 @@ class SmsRecoveryWorker(
         private const val FOREGROUND_RESYNC_MIN_INTERVAL_MS = 60_000L
         private const val UNIQUE_NOW = "sms-recovery-now"
         private const val UNIQUE_PERIODIC = "sms-recovery-periodic"
+        private const val KEY_FOLLOW_UP = "recovery_follow_up"
         private const val KEY_FORCED_SINCE = "forced_since"
 
         fun schedule(context: Context) {
@@ -745,7 +735,8 @@ class SmsRecoveryWorker(
                     "$UNIQUE_NOW-follow-up", ExistingWorkPolicy.REPLACE,
                     OneTimeWorkRequestBuilder<SmsRecoveryWorker>()
                         .setInitialDelay(2, TimeUnit.SECONDS)
-                        .setInputData(Data.Builder().putBoolean("v128_trigger", true).build()).build())
+                        .setInputData(Data.Builder().putBoolean("v128_trigger", true)
+                            .putBoolean(KEY_FOLLOW_UP, true).build()).build())
             }
 
         }

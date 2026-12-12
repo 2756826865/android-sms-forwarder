@@ -114,7 +114,7 @@ fun RuleManagementScreen(
                 FloatingActionButton(
                     onClick = { onNavigateToEditor(null) },
                     containerColor = BrandGreen,
-                    contentColor = Color.White,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
                     shape = CircleShape,
                     modifier = Modifier.padding(bottom = org.fossify.messages.ui.compose.navigation.LocalGatewayBottomPadding.current) // 预留底部浮动导航栏动态避让
                 ) {
@@ -172,7 +172,7 @@ fun RuleManagementScreen(
                         repository.setRulesEnabled(checked)
                     },
                     colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
+                        checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
                         checkedTrackColor = BrandGreen
                     )
                 )

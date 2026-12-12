@@ -31,13 +31,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
-import org.fossify.commons.extensions.notificationManager
-import org.fossify.messages.extensions.conversationsDB
-import org.fossify.messages.extensions.markThreadMessagesRead
-import org.fossify.messages.extensions.messagesDB
 import org.fossify.messages.helpers.ShadowRepository
-import org.fossify.messages.helpers.refreshConversations
-import org.fossify.messages.helpers.refreshMessages
 import org.fossify.messages.helpers.stripInvisibleAndTrim
 import org.fossify.messages.messaging.sendMessageCompat
 import org.fossify.messages.models.ForwardingShadowAttempt
@@ -1044,16 +1038,8 @@ class MultiChannelForwardWorker(
                         "；跳过：${skippedReasons.joinToString("；")}"
                     history.markSuccess(historyRecordId, "已提交：${successes.joinToString("、")}$skippedDetail")
                 }
-                val isSmsWork = previousRecord?.workId?.startsWith("sms-") == true
-                if (
-                    !isTest &&
-                    isSmsWork &&
-                    config.markAsReadAfterForward &&
-                    sender.isNotBlank() &&
-                    (threadId > 0L || sender.any { it.isDigit() })
-                ) {
-                    val providerMsgId = parseProviderSmsId(previousRecord?.workId.orEmpty())
-                    markSmsAsRead(applicationContext, threadId, sender, providerMsgId, receivedAt)
+                if (!isTest && config.markAsReadAfterForward) {
+                    SmsReadBatch.afterSuccess(applicationContext, previousRecord)
                 }
                 Log.d(TAG, "result: success")
                 Result.success()
@@ -1844,134 +1830,6 @@ class MultiChannelForwardWorker(
         }
     }
 
-    private fun parseProviderSmsId(workId: String): Long {
-        if (!workId.startsWith("sms-") || workId.startsWith("sms-minimal-") || workId.startsWith("sms-notify-")) {
-            return -1L
-        }
-        val rest = workId.removePrefix("sms-")
-        val digits = rest.takeWhile { it in '0'..'9' }
-        if (digits.isEmpty() || (rest.length > digits.length && rest[digits.length] != '-')) {
-            return -1L
-        }
-        return digits.toLongOrNull()
-            ?.takeIf { it in 1 until org.fossify.messages.services.IncomingSmsService.SYNTHETIC_MESSAGE_BASE }
-            ?: -1L
-    }
-
-    private fun markSmsAsRead(
-        context: Context,
-        threadId: Long,
-        sender: String,
-        providerMessageId: Long = -1L,
-        receivedAt: Long = 0L,
-    ) {
-        try {
-            var targetThreadId = threadId
-            if (targetThreadId <= 0L && sender.isNotBlank()) {
-                targetThreadId = runCatching {
-                    android.provider.Telephony.Threads.getOrCreateThreadId(context, sender)
-                }.getOrDefault(0L)
-            }
-            if (providerMessageId > 0L) {
-                val msgUri = android.content.ContentUris.withAppendedId(
-                    android.provider.Telephony.Sms.CONTENT_URI,
-                    providerMessageId,
-                )
-                val values = android.content.ContentValues(1).apply {
-                    put(android.provider.Telephony.Sms.READ, 1)
-                    put(android.provider.Telephony.Sms.SEEN, 1)
-                }
-                runCatching {
-                    context.contentResolver.update(
-                        msgUri,
-                        values,
-                        "${android.provider.Telephony.Sms.READ} = 0",
-                        null,
-                    )
-                }
-                val localMsg = runCatching { context.messagesDB.getMessageWithId(providerMessageId) }.getOrNull()
-                if (localMsg != null && !localMsg.read) {
-                    runCatching { context.messagesDB.insertOrUpdate(localMsg.copy(read = true)) }
-                }
-                if (targetThreadId <= 0L && localMsg != null && localMsg.threadId > 0L) {
-                    targetThreadId = localMsg.threadId
-                }
-                if (targetThreadId > 0L) {
-                    val roomUnread = runCatching {
-                        context.messagesDB.countUnreadNonRecycledInboxMessages(targetThreadId)
-                    }.getOrDefault(0)
-                    val providerUnread = if (targetThreadId < org.fossify.messages.services.IncomingSmsService.SYNTHETIC_MESSAGE_BASE) {
-                        runCatching {
-                            context.contentResolver.query(
-                                android.provider.Telephony.Sms.CONTENT_URI,
-                                arrayOf(android.provider.Telephony.Sms._ID),
-                                "${android.provider.Telephony.Sms.THREAD_ID} = ? AND ${android.provider.Telephony.Sms.TYPE} = ? AND ${android.provider.Telephony.Sms.READ} = 0",
-                                arrayOf(
-                                    targetThreadId.toString(),
-                                    android.provider.Telephony.Sms.MESSAGE_TYPE_INBOX.toString(),
-                                ),
-                                null,
-                            )?.use { it.count } ?: 0
-                        }.getOrDefault(0)
-                    } else 0
-                    val remainingUnread = maxOf(roomUnread, providerUnread)
-                    val existingConv = runCatching {
-                        context.conversationsDB.getConversationWithThreadId(targetThreadId)
-                    }.getOrNull()
-                    if (existingConv != null) {
-                        runCatching {
-                            context.conversationsDB.insertOrUpdate(
-                                existingConv.copy(
-                                    read = remainingUnread == 0,
-                                    unreadCount = remainingUnread,
-                                )
-                            )
-                        }
-                    } else if (remainingUnread == 0) {
-                        runCatching { context.conversationsDB.markRead(targetThreadId) }
-                    }
-                    if (remainingUnread == 0) {
-                        context.notificationManager.cancel(targetThreadId.hashCode())
-                    }
-                    refreshMessages()
-                    refreshConversations()
-                }
-                Log.d(TAG, "markSmsAsRead: message $providerMessageId marked read (thread=$targetThreadId)")
-                return
-            }
-            if (targetThreadId > 0L) {
-                val hasNewerUnread = if (receivedAt > 0L &&
-                    targetThreadId < org.fossify.messages.services.IncomingSmsService.SYNTHETIC_MESSAGE_BASE
-                ) {
-                    runCatching {
-                        context.contentResolver.query(
-                            android.provider.Telephony.Sms.CONTENT_URI,
-                            arrayOf(android.provider.Telephony.Sms._ID),
-                            "${android.provider.Telephony.Sms.THREAD_ID} = ? AND ${android.provider.Telephony.Sms.TYPE} = ? AND ${android.provider.Telephony.Sms.READ} = 0 AND ${android.provider.Telephony.Sms.DATE} > ?",
-                            arrayOf(
-                                targetThreadId.toString(),
-                                android.provider.Telephony.Sms.MESSAGE_TYPE_INBOX.toString(),
-                                (receivedAt + 2_000L).toString(),
-                            ),
-                            null,
-                        )?.use { it.moveToFirst() } ?: false
-                    }.getOrDefault(false)
-                } else false
-                if (!hasNewerUnread) {
-                    context.notificationManager.cancel(targetThreadId.hashCode())
-                    if (targetThreadId < org.fossify.messages.services.IncomingSmsService.SYNTHETIC_MESSAGE_BASE) {
-                        context.markThreadMessagesRead(targetThreadId)
-                    }
-                    context.conversationsDB.markRead(targetThreadId)
-                    refreshConversations()
-                    Log.d(TAG, "markSmsAsRead: thread $targetThreadId marked as read")
-                }
-            }
-        } catch (t: Throwable) {
-            Log.w(TAG, "Failed to mark SMS as read for sender $sender, threadId $threadId", t)
-        }
-    }
-
     companion object {
         private const val KEY_GROUP_PLAN = "group_execution_plan"
         private const val TAG = "MultiChannelForward"
@@ -2122,6 +1980,7 @@ class MultiChannelForwardWorker(
             rawBody: String = "",
             rawBodyHashOverride: String = "",
             isNetworkFailover: Boolean = false,
+            readBatch: SmsReadBatch? = null,
         ) {
             val stableSmsDirectSource = originalSmsDirectSource.ifBlank {
                 SmsDirectBillingPolicy.workerSource(uniqueId, receivedAt, uniqueId)
@@ -2134,8 +1993,12 @@ class MultiChannelForwardWorker(
                 requestedInstance?.channelType != ForwardingChannels.CHANNEL_GROUP)) { "手动重试不能展开通道组" }
             if (targetChannel == ForwardingChannels.CHANNEL_GROUP || requestedInstance?.channelType == ForwardingChannels.CHANNEL_GROUP) {
                 val groupIdentity = targetInstanceId.ifBlank { ForwardingChannels.CHANNEL_GROUP }
-                if (requestedInstance != null && !requestedInstance.enabled) return
+                if (requestedInstance != null && !requestedInstance.enabled) {
+                    readBatch?.targets?.reject()
+                    return
+                }
                 if (groupIdentity in visitedGroupIds) {
+                    readBatch?.targets?.reject()
                     val history = ForwardingHistoryStore(context)
                     val historyId = history.registerQueued(
                         workId = uniqueId,
@@ -2163,6 +2026,7 @@ class MultiChannelForwardWorker(
                     .filterNot { it == ForwardingChannels.CHANNEL_GROUP || it == targetInstanceId }
                     .toSet()
                 if (members.isEmpty()) {
+                    readBatch?.targets?.reject()
                     val history = ForwardingHistoryStore(context)
                     val historyId = history.registerQueued(
                         workId = uniqueId,
@@ -2181,6 +2045,7 @@ class MultiChannelForwardWorker(
                     require(mode in setOf(GroupExecutionPolicy.UNTIL_SUCCESS, GroupExecutionPolicy.UNTIL_FAIL)) { "未知通道组执行策略" }
                     val selected = members.mapNotNull { id -> multiConfig.getChannelInstanceById(id) }
                     if (selected.isEmpty()) {
+                        readBatch?.targets?.reject()
                         val history = ForwardingHistoryStore(context)
                         val historyId = history.registerQueued(
                             workId = uniqueId,
@@ -2197,6 +2062,14 @@ class MultiChannelForwardWorker(
                     require(selected.size <= 16 && selected.none { it.channelType == ForwardingChannels.CHANNEL_GROUP }) {
                         "顺序通道组最多16个成员，暂不支持嵌套组"
                     }
+                    if (members.size != selected.size) readBatch?.targets?.reject()
+                    readBatch?.targets?.addSequence(
+                        selected.mapIndexed { index, member ->
+                            ForwardingHistoryStore.recordId("$uniqueId-step-$index", "instance_${member.id}") to
+                                (member.channelType == ForwardingChannels.SMS_DIRECT)
+                        },
+                        stopOnSuccess = mode == GroupExecutionPolicy.UNTIL_SUCCESS,
+                    )
                     val first = selected.first()
                     val plan = JSONObject().put("run", uniqueId).put("mode", mode).put("index", 0).put("groupId", groupIdentity)
                         .put("members", org.json.JSONArray(selected.map { it.id }))
@@ -2234,6 +2107,7 @@ class MultiChannelForwardWorker(
                         originalSmsDirectSource = stableSmsDirectSource,
                         rawBody = rawBody,
                         rawBodyHashOverride = rawBodyHashOverride,
+                        readBatch = readBatch,
                     )
                 }
                 return
@@ -2243,6 +2117,10 @@ class MultiChannelForwardWorker(
             val constraintChannel = if (targetInstanceId.isNotBlank()) {
                 MultiForwardConfig(context).getChannelInstanceById(targetInstanceId)?.channelType ?: targetChannel
             } else targetChannel
+            readBatch?.targets?.add(
+                ForwardingHistoryStore.recordId(uniqueId, effectiveChannel),
+                constraintChannel == ForwardingChannels.SMS_DIRECT,
+            )
             if (groupPlan.isNotBlank()) {
                 val executionStatus = history.groupStatus(ForwardingHistoryStore.recordId(uniqueId, effectiveChannel))
                 if (executionStatus in setOf(ForwardingHistoryStore.STATUS_RUNNING,

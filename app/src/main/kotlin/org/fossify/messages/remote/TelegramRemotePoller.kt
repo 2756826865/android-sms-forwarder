@@ -52,13 +52,8 @@ class TelegramRemotePoller(
                     break
                 } catch (e: Exception) {
                     if (!running.get() || !isCurrent()) break
-                    Log.e(TAG, "TG poll error", e)
                     val err = "轮询异常：${e.message ?: e.javaClass.simpleName}"
-                    onStatus(err)
-                    sourceInstanceId?.let { id ->
-                        RemoteSourceRepository.getInstance(context)
-                            .updateConnectionState(id, RemoteSourceConnectionState.ERROR, errorMessage = err)
-                    }
+                    if (reportError(err)) Log.e(TAG, "TG poll error", e)
                     0L
                 }
                 if (!running.get() || !isCurrent()) break
@@ -122,7 +117,17 @@ class TelegramRemotePoller(
         }
     }
 
-    private fun checkWebhookConflict(baseUrl: String, token: String, instanceId: String): Boolean {
+    private fun reportError(error: String, errorCode: Int = 0): Boolean {
+        if (!isCurrent()) return false
+        val id = sourceInstanceId ?: return false
+        val changed = RemoteSourceRepository.getInstance(context).updateConnectionState(
+            id, RemoteSourceConnectionState.ERROR, errorCode, error
+        )
+        if (changed) onStatus(error)
+        return changed
+    }
+
+    private fun checkWebhookConflict(baseUrl: String, token: String): Boolean {
         if (!webhookChecked) {
             try {
                 val url = "$baseUrl/bot$token/getWebhookInfo"
@@ -135,13 +140,8 @@ class TelegramRemotePoller(
                             val result = json.optJSONObject("result")
                             val currentWebhookUrl = result?.optString("url").orEmpty()
                             if (currentWebhookUrl.isNotBlank()) {
-                                Log.w(TAG, "Telegram Bot has existing webhook configured. Long polling conflicts with active webhook.")
                                 val tip = "检测到已配置外部 Webhook，Telegram 不允许同时长轮询，请先在 Telegram 解除 Webhook"
-                                onStatus(tip)
-                                if (instanceId.isNotBlank()) {
-                                    RemoteSourceRepository.getInstance(context)
-                                        .updateConnectionState(instanceId, RemoteSourceConnectionState.ERROR, errorMessage = tip)
-                                }
+                                if (reportError(tip)) Log.w(TAG, "Telegram long polling conflicts with active webhook.")
                                 return false
                             }
                             webhookChecked = true
@@ -173,9 +173,9 @@ class TelegramRemotePoller(
 
         val token = instance.optString("botToken")
         if (token.isBlank()) {
-            onStatus("缺少 Telegram Bot Token")
-            if (isCurrent())
-                repo.updateConnectionState(instance.id, RemoteSourceConnectionState.CONFIG_REQUIRED)
+            if (isCurrent() && repo.updateConnectionState(instance.id, RemoteSourceConnectionState.CONFIG_REQUIRED)) {
+                onStatus("缺少 Telegram Bot Token")
+            }
             networkWakeup.await(10_000)
             return null
         }
@@ -184,15 +184,12 @@ class TelegramRemotePoller(
         val baseUrl = normalizeTelegramBaseUrl(rawHost)
         if (!org.fossify.messages.forwarding.ForwardingUrlPolicy.isAllowed(baseUrl, allowPrivateHttp = true)) {
             val err = "Telegram 反代地址必须使用 HTTPS（局域网除外）"
-            onStatus(err)
-            if (isCurrent()) {
-                repo.updateConnectionState(instance.id, RemoteSourceConnectionState.ERROR, errorMessage = err)
-            }
+            reportError(err)
             networkWakeup.await(15_000)
             return null
         }
 
-        if (!checkWebhookConflict(baseUrl, token, instance.id)) {
+        if (!checkWebhookConflict(baseUrl, token)) {
             networkWakeup.await(15_000)
             return null
         }
@@ -204,9 +201,7 @@ class TelegramRemotePoller(
             val body = response.body?.string().orEmpty()
             if (!response.isSuccessful || body.isBlank()) {
                 val err = "HTTP ${response.code}: ${response.message}"
-                onStatus(err)
-                if (isCurrent())
-                    repo.updateConnectionState(instance.id, RemoteSourceConnectionState.ERROR, errorCode = response.code, errorMessage = err)
+                reportError(err, response.code)
                 val error = runCatching { JSONObject(body) }.getOrNull()
                 return retryAfterSeconds(response, error)
             }
@@ -214,14 +209,13 @@ class TelegramRemotePoller(
             if (!json.optBoolean("ok", false)) {
                 val desc = json.optString("description")
                 val err = "TG API 错误：$desc"
-                onStatus(err)
-                if (isCurrent())
-                    repo.updateConnectionState(instance.id, RemoteSourceConnectionState.ERROR, errorMessage = err)
+                reportError(err)
                 return retryAfterSeconds(response, json)
             }
 
-            if (isCurrent())
-                repo.updateConnectionState(instance.id, RemoteSourceConnectionState.READY)
+            if (isCurrent() && repo.updateConnectionState(instance.id, RemoteSourceConnectionState.READY)) {
+                onStatus("Telegram 长轮询已就绪")
+            }
 
             val result = json.optJSONArray("result") ?: return 0L
             for (i in 0 until result.length()) {

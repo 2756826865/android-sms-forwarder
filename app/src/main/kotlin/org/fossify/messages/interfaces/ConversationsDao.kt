@@ -33,17 +33,9 @@ interface ConversationsDao {
     @Query("SELECT * FROM conversations WHERE thread_id = :threadId")
     fun getConversationWithThreadId(threadId: Long): Conversation?
 
-    @Query(
-        "SELECT * FROM conversations WHERE (phone_number = :sender " +
-            "OR phone_number = :withPrefix OR phone_number = :withoutPrefix " +
-            "OR title = :sender OR title = :withPrefix OR title = :withoutPrefix) " +
-            "AND is_group_conversation = 0 ORDER BY date DESC LIMIT 1"
-    )
-    fun findConversationBySenderOrTitle(
-        sender: String,
-        withPrefix: String = sender,
-        withoutPrefix: String = sender
-    ): Conversation?
+    // A display title is not sender identity. Two matches are sufficient to reject ambiguity.
+    @Query("SELECT * FROM conversations WHERE phone_number IN (:sender, :alternate) AND is_group_conversation = 0 LIMIT 2")
+    fun findConversationByAddress(sender: String, alternate: String): List<Conversation>
 
     @Query("SELECT thread_id FROM conversations WHERE thread_id IN (:threadIds)")
     fun getExistingThreadIds(threadIds: List<Long>): List<Long>
@@ -63,6 +55,9 @@ interface ConversationsDao {
             "ORDER BY date DESC LIMIT :limit"
     )
     fun getConversationsWithText(text: String, limit: Int = 50): List<Conversation>
+
+    @Query("UPDATE conversations SET read = (:remaining = 0), unread_count = :remaining WHERE thread_id = :threadId")
+    fun updateUnreadAfterForward(threadId: Long, remaining: Int)
 
     @Query("UPDATE conversations SET read = 1, unread_count = 0 WHERE thread_id = :threadId")
     fun markRead(threadId: Long)

@@ -6,6 +6,12 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Bundle
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.Modifier
+import org.fossify.messages.ui.compose.theme.GatewayWallpaper
 import org.fossify.messages.ui.compose.forwarding.ChannelHubScreen
 import org.fossify.messages.ui.compose.theme.GatewayTheme
 import android.text.InputType
@@ -49,7 +55,10 @@ class ForwardingChannelsActivity : SimpleActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             GatewayTheme {
-                ChannelHubScreen(onBack = { finish() })
+                Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+                    GatewayWallpaper()
+                    ChannelHubScreen(onBack = { finish() })
+                }
             }
         }
     }

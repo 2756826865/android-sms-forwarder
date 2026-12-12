@@ -92,7 +92,14 @@ internal fun SchemeASettingsHome(
     }
 
     val appearanceSummary = resolveAppearanceSummary(appearance)
-    val forwardSummary = remember(resumeTick) {
+    var showForwardSettings by remember { mutableStateOf(false) }
+    if (showForwardSettings) {
+        org.fossify.messages.ui.compose.forwarding.ForwardSettingsDialog(
+            onDismiss = { showForwardSettings = false }
+        )
+    }
+    // Dismissing a Compose dialog does not resume its Activity.
+    val forwardSummary = remember(resumeTick, showForwardSettings) {
         val mf = MultiForwardConfig(context)
         val simText = listOf(mf.simOneLabel, mf.simTwoLabel).filter { it.isNotBlank() }.joinToString("/")
             .ifBlank { "双卡显示名称" }
@@ -217,7 +224,7 @@ internal fun SchemeASettingsHome(
                             iconBg = Color(0xFF4F46E5).copy(alpha = if (isDark) 0.22f else 0.11f),
                             primaryText = primaryText,
                             secondaryText = secondaryText,
-                            onClick = { onOpen("转发与双卡总设置") }
+                            onClick = { showForwardSettings = true }
                         )
                         HorizontalDivider(thickness = 0.8.dp, color = dividerColor, modifier = Modifier.padding(start = 62.dp))
                         BorderedSettingRow(

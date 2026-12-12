@@ -40,6 +40,7 @@ import org.fossify.messages.extensions.syncThreadToLocal
 import org.fossify.messages.forwarding.ForwardingChannelInstance
 import org.fossify.messages.forwarding.ForwardingChannels
 import org.fossify.messages.forwarding.ForwardingHistoryStore
+import org.fossify.messages.forwarding.SmsReadBatch
 import org.fossify.messages.forwarding.ForwardingMessageFormatter
 import org.fossify.messages.forwarding.ForwardingRuleDecision
 import org.fossify.messages.forwarding.ForwardingRuleEngine
@@ -55,6 +56,7 @@ import org.fossify.messages.helpers.refreshMessages
 import org.fossify.messages.helpers.stripInvisibleAndTrim
 import org.fossify.messages.messaging.IncomingSmsUiSyncWorker
 import org.fossify.messages.messaging.ReceivingSubscriptionReader
+import org.fossify.messages.messaging.SmsForwardingProof
 import org.fossify.messages.messaging.SmsIngressIdentity
 import org.fossify.messages.messaging.SmsIngressJournal
 import org.fossify.messages.messaging.SmsRecoveryWorker
@@ -320,7 +322,7 @@ open class IncomingSmsService : Service() {
         if (filteredOut) {
             Log.i(
                 TAG,
-                "incoming SMS from $address was filtered by user rules; persisting without forwarding",
+                "incoming SMS was filtered by user rules; persisting without forwarding",
             )
             ShadowRepository.recordStep(this, operationId, "FILTER_MATCHED", "OBSERVED")
         }
@@ -336,6 +338,7 @@ open class IncomingSmsService : Service() {
         val ingress = SmsIngressIdentity(this).broadcast(address, body, sentAt, receivedAt,
             subscriptionId, fingerprint, insertedMessageId)
         val uniqueId = ingress.workId
+        val vetoed = SmsForwardingProof(this).vetoed(uniqueId, ingress.receivedAt, filteredOut)
         if (filteredOut) {
             // 关键：命中过滤时在转发历史中登记为 skipped。
             // 这样 SmsRecoveryWorker 扫描到此消息时（已经在 Room 里），
@@ -478,7 +481,7 @@ open class IncomingSmsService : Service() {
             receiverStatus.enabled ||
             enabledForwardChannels.isNotEmpty()
         val forwardingTemporarilyPaused = !filteredOut && !remoteCommandConsumed &&
-            org.fossify.messages.forwarding.ForwardingPauseController.isPaused(applicationContext)
+            vetoed
         if (forwardingTemporarilyPaused) {
             recordNotificationAlreadyForwarded(
                 context = applicationContext,
@@ -541,12 +544,14 @@ open class IncomingSmsService : Service() {
                         )
                     }
 
+                val readBatch = SmsReadBatch.begin(this, uniqueId, address, body, receivedAt, resolvedThreadId)
                 // 2. 实例级靶向投递
                 if (ruleDecision.targets.isNotEmpty()) {
                     ruleDecision.targets.forEach { target ->
                         val targetKey = target.instanceId.ifBlank { target.channelType }
                         ShadowRepository.recordDelivery(this, operationId, targetKey, "QUEUED")
                         MultiChannelForwardWorker.enqueueSingle(
+                            readBatch = readBatch,
                             context = this,
                             sender = address,
                             body = target.renderedContent,
@@ -571,6 +576,7 @@ open class IncomingSmsService : Service() {
                     Log.i(TAG, "rules enabled but matched 0 targets: ${ruleDecision.reason}")
                 }
                 enqueueStandaloneSmsDirectIfOutOfRuleScope(
+                    readBatch = readBatch,
                     context = this,
                     address = address,
                     body = body,
@@ -582,6 +588,7 @@ open class IncomingSmsService : Service() {
                     originalSim = ingressSimSnapshot,
                     rulesConfig = rulesConfig,
                 )
+                readBatch?.seal()
             } else if (hasAnyForwardTarget) {
                 // 规则未启用时仍按实例逐一投递，不能把同类型多个实例压缩成一个类型。
                 enqueueForwardingFallback(
@@ -772,7 +779,7 @@ open class IncomingSmsService : Service() {
                 // 廉价过滤（微秒级，不查联系人）。命中时仍然写库保证不丢，只是不转发。
                 var filteredOut = isFilteredCheap(appContext, address, body)
                 if (filteredOut) {
-                    Log.i(TAG, "minimal: $address matched user filter; will persist but skip forwarding")
+                    Log.i(TAG, "minimal: SMS matched user filter; will persist but skip forwarding")
                 }
 
                 // 1. 写系统短信库
@@ -827,6 +834,7 @@ open class IncomingSmsService : Service() {
                     val routingAllowed =
                         receipt?.let { SmsIngressJournal(appContext).routingAllowed(it.key) } != false
                     filteredOut = isFilteredForReceive(appContext, address, body)
+                    val vetoed = SmsForwardingProof(appContext).vetoed(ingress.workId, ingress.receivedAt, filteredOut)
                     if (!filteredOut && receipt != null) {
                         org.fossify.messages.messaging.SmsIngressAlerts(appContext)
                             .enqueue(receipt.key, insertedMessageId, address, body, 0L)
@@ -848,7 +856,7 @@ open class IncomingSmsService : Service() {
                             subscriptionId = subscriptionId,
                         )
                     } else if (!filteredOut && routingAllowed &&
-                        org.fossify.messages.forwarding.ForwardingPauseController.isPaused(appContext, ingress.receivedAt)
+                        vetoed
                     ) {
                         recordNotificationAlreadyForwarded(
                             context = appContext,
@@ -926,6 +934,7 @@ open class IncomingSmsService : Service() {
                 val routingAllowed =
                     receipt?.let { SmsIngressJournal(appContext).routingAllowed(it.key) } != false
                 filteredOut = isFilteredForReceive(appContext, address, body)
+                val vetoed = SmsForwardingProof(appContext).vetoed(ingress.workId, ingress.receivedAt, filteredOut)
                 if (!filteredOut && receipt != null) {
                     org.fossify.messages.messaging.SmsIngressAlerts(appContext).enqueue(
                         receipt.key, insertedMessageId, address, body, resolvedMinimalThreadId)
@@ -941,7 +950,7 @@ open class IncomingSmsService : Service() {
                 )
                 var budgetBlockedForwarding = false
                 if (filteredOut) {
-                    Log.i(TAG, "minimal: skipped forwarding for filtered sender $address (id=$insertedMessageId)")
+                    Log.i(TAG, "minimal: skipped forwarding for filtered sender (id=$insertedMessageId)")
                 } else if (!routingAllowed) {
                     budgetBlockedForwarding = true
                 } else if (alreadyByNotifyPersisted) {
@@ -953,7 +962,7 @@ open class IncomingSmsService : Service() {
                         receivedAt = ingress.receivedAt,
                         subscriptionId = subscriptionId,
                     )
-                } else if (org.fossify.messages.forwarding.ForwardingPauseController.isPaused(appContext, ingress.receivedAt)) {
+                } else if (vetoed) {
                     recordNotificationAlreadyForwarded(
                         context = appContext,
                         workId = ingress.workId,
@@ -1129,6 +1138,7 @@ open class IncomingSmsService : Service() {
             originalSim: org.fossify.messages.forwarding.ForwardingSimSnapshot? = null,
             allowedInstanceIdsOverride: Set<String>? = null,
         ): Int {
+            val readBatch = SmsReadBatch.begin(context, uniqueId, address, body, receivedAt, threadId)
             if (ruleDecision != null) {
                 var enqueued = 0
                 ruleDecision.targets.forEach { target ->
@@ -1139,6 +1149,7 @@ open class IncomingSmsService : Service() {
                         return@forEach
                     }
                     MultiChannelForwardWorker.enqueueSingle(
+                        readBatch = readBatch,
                         originalSim = originalSim,
                         context = context, sender = address,
                         body = target.renderedContent, receivedAt = receivedAt, subscriptionId = subscriptionId,
@@ -1152,6 +1163,7 @@ open class IncomingSmsService : Service() {
                     enqueued++
                 }
                 if (enqueueStandaloneSmsDirectIfOutOfRuleScope(
+                    readBatch = readBatch,
                     context = context,
                     address = address,
                     body = body,
@@ -1165,6 +1177,7 @@ open class IncomingSmsService : Service() {
                 )) {
                     enqueued++
                 }
+                readBatch?.seal()
                 return enqueued
             }
             val multiConfig = MultiForwardConfig(context)
@@ -1187,6 +1200,7 @@ open class IncomingSmsService : Service() {
             allowedInstances.forEach { instance ->
                 operationId?.let { ShadowRepository.recordDelivery(context, it, instance.id, "QUEUED") }
                 MultiChannelForwardWorker.enqueueSingle(
+                    readBatch = readBatch,
                     originalSim = originalSim,
                     context = context,
                     sender = address,
@@ -1219,6 +1233,7 @@ open class IncomingSmsService : Service() {
             legacyChannels.forEach { channel ->
                 operationId?.let { ShadowRepository.recordDelivery(context, it, channel, "QUEUED") }
                 MultiChannelForwardWorker.enqueueSingle(
+                    readBatch = readBatch,
                     originalSim = originalSim,
                     context = context,
                     sender = address,
@@ -1235,6 +1250,7 @@ open class IncomingSmsService : Service() {
                 )
                 enqueued++
             }
+            readBatch?.seal()
             return enqueued
         }
 
@@ -1249,6 +1265,7 @@ open class IncomingSmsService : Service() {
             threadId: Long = 0L,
             originalSim: org.fossify.messages.forwarding.ForwardingSimSnapshot? = null,
             rulesConfig: ForwardingRulesConfig? = runCatching { ForwardingRulesConfig(context) }.getOrNull(),
+            readBatch: SmsReadBatch? = null,
         ): Boolean {
             if (rulesConfig == null || !rulesConfig.enabled ||
                 rulesConfig.scope != ForwardingRulesConfig.SCOPE_FORWARDING_ONLY
@@ -1283,6 +1300,7 @@ open class IncomingSmsService : Service() {
             smsDirectInstances.forEach { instance ->
                 operationId?.let { ShadowRepository.recordDelivery(context, it, instance.id, "QUEUED") }
                 MultiChannelForwardWorker.enqueueSingle(
+                    readBatch = readBatch,
                     originalSim = originalSim,
                     context = context,
                     sender = address,
@@ -1306,6 +1324,7 @@ open class IncomingSmsService : Service() {
             ) {
                 operationId?.let { ShadowRepository.recordDelivery(context, it, ForwardingChannels.SMS_DIRECT, "QUEUED") }
                 MultiChannelForwardWorker.enqueueSingle(
+                    readBatch = readBatch,
                     originalSim = originalSim,
                     context = context,
                     sender = address,
@@ -1392,15 +1411,7 @@ open class IncomingSmsService : Service() {
                 org.fossify.messages.helpers.ConversationRefreshRevision.changed()
                 val previous = context.messagesDB.getMessageWithKey(messageId, false)
                 if (previous == null && messageId < SYNTHETIC_MESSAGE_BASE) {
-                    val matchedSyn = context.messagesDB.getSyntheticMessagesBetween(
-                        SYNTHETIC_MESSAGE_BASE, message.date - 2, message.date + 2,
-                    ).singleOrNull { message.matchesLocalSms(it) }
-                    if (matchedSyn != null) {
-                        context.messagesDB.deleteByKey(matchedSyn.id, false)
-                        if (matchedSyn.threadId != threadId && !context.messagesDB.hasThreadMessages(matchedSyn.threadId)) {
-                            context.conversationsDB.deleteThreadId(matchedSyn.threadId)
-                        }
-                    }
+                    context.reconcileNewInboxRows(listOf(message))
                 }
                 context.messagesDB.insertOrUpdate(
                     message.copy(read = providerRead ?: previous?.read ?: message.read)
@@ -1792,6 +1803,19 @@ open class IncomingSmsService : Service() {
             }
         }
 
+        private fun isNotificationInstruction(context: Context, text: String): Boolean {
+            val config = org.fossify.messages.remote.RemoteSmsCommandConfig(context)
+            val sources = org.fossify.messages.remote.repository.RemoteSourceRepository.getInstance(context)
+                .getSourcesByType(org.fossify.messages.remote.repository.RemoteSourceType.SMS)
+                .filter { it.enabled }
+            if (sources.isEmpty() && !config.enabled) return false
+            val prefixes = sources.map { it.customCommandPrefix.ifBlank { config.customPrefix } } + config.customPrefix
+            return prefixes.distinct().any { prefix ->
+                org.fossify.messages.remote.RemoteSmsCommand.parse(text, prefix) != null ||
+                    org.fossify.messages.remote.RemoteQueryExecutor.parseQuery(text, prefix) != null
+            }
+        }
+
         fun forwardFromNotificationFallback(
             context: Context,
             rawSender: String,
@@ -1819,7 +1843,12 @@ open class IncomingSmsService : Service() {
             if (!multiConfig.anyEnabled() && !pushPlusEnabled && !hasEnabledInstances) {
                 return false
             }
-            if (org.fossify.messages.forwarding.ForwardingPauseController.isPaused(appContext, dedupeNowMs)) {
+            val vetoed = if (providerMessageId in 1L until SYNTHETIC_MESSAGE_BASE) {
+                    SmsForwardingProof(appContext).vetoed("sms-$providerMessageId", receivedAt)
+                } else {
+                    org.fossify.messages.forwarding.ForwardingPauseController.blocksReceipt(appContext, receivedAt)
+                }
+            if (vetoed) {
                 if (providerMessageId > 0L && providerMessageId < SYNTHETIC_MESSAGE_BASE) {
                     val pausedId = "sms-$providerMessageId"
                     runCatching {
@@ -1837,6 +1866,9 @@ open class IncomingSmsService : Service() {
                 }
                 return false
             }
+            // Notification text and contact labels are presentation data, not authoritative SMS.
+            // Leave command handling to the protected receipt path. Do not relay command text.
+            if (isNotificationInstruction(appContext, cleanBody)) return false
             if (!claimNotificationSmsForward(cleanBody, dedupeNowMs, sender = sender, subscriptionId = subscriptionId)) {
                 Log.i(TAG, "Skip notification SMS fallback forward (already paired with broadcast)")
                 return true
@@ -1848,7 +1880,10 @@ open class IncomingSmsService : Service() {
             }
             val hasDigitSender = sender.any { it.isDigit() }
             if (isFilteredForReceive(appContext, sender, cleanBody)) {
-                Log.i(TAG, "Notification fallback SMS from $sender matched user filter; skip forwarding")
+                if (providerMessageId in 1L until SYNTHETIC_MESSAGE_BASE) {
+                    SmsForwardingProof(appContext).vetoed(uniqueId, receivedAt, filtered = true)
+                }
+                Log.i(TAG, "Notification fallback SMS matched user filter; skip forwarding")
                 if (!hasDigitSender || providerMessageId <= 0L) {
                     // Notification title lacked a real phone number; release claim so broadcast/provider
                     // with the real sender address can evaluate whitelist/contact rules accurately.
@@ -1872,54 +1907,10 @@ open class IncomingSmsService : Service() {
                 return true
             }
             val ruleDecision = evaluateCheapRules(appContext, sender, cleanBody, subscriptionId, receivedAt)
-            val remoteCommandAllowed = !rulesConfig.affectsRemoteCommands() ||
-                !rulesConfig.enabled ||
-                rulesConfig.rules.none { it.enabled } ||
-                ruleDecision?.matchedRules?.isNotEmpty() == true
-            val smsCmdCfg = org.fossify.messages.remote.RemoteSmsCommandConfig(appContext)
-            val looksLikeRemoteSmsCmd = smsCmdCfg.enabled &&
-                org.fossify.messages.remote.RemoteSmsCommand.parse(cleanBody, smsCmdCfg.customPrefix) != null
-            if (!hasDigitSender && looksLikeRemoteSmsCmd) {
-                // Notification only has a contact display name; defer to broadcast so phone-number
-                // whitelist authorization can succeed cleanly.
-                releaseNotificationSmsForward(cleanBody, sender = sender, subscriptionId = subscriptionId)
-                return false
-            }
-            val consumedAsRemoteCmd = runCatching {
-                val cmdConsumed = if (hasDigitSender) {
-                    RemoteSmsCommandProcessor.tryConsume(
-                        context = appContext,
-                        sender = sender,
-                        body = cleanBody,
-                        subscriptionId = subscriptionId,
-                        messageTimestamp = receivedAt,
-                        messageId = providerMessageId.takeIf { it > 0L } ?: -1L,
-                        allowExecution = remoteCommandAllowed,
-                    )
-                } else {
-                    false
-                }
-                cmdConsumed || looksLikeRemoteSmsCmd
-            }.getOrDefault(false)
-            if (consumedAsRemoteCmd) {
-                runCatching {
-                    ForwardingHistoryStore(appContext).registerSkipped(
-                        workId = uniqueId,
-                        channel = "system",
-                        sender = sender,
-                        body = cleanBody,
-                        receivedAt = receivedAt,
-                        subscriptionId = subscriptionId,
-                        detail = "识别为远程发信指令，跳过外部渠道转发",
-                    )
-                    if (uniqueId.startsWith("sms-") && !uniqueId.startsWith("sms-notify-")) {
-                        org.fossify.messages.messaging.SmsForwardingProof(appContext).record(uniqueId)
-                    }
-                }
-                return true
-            }
             if (rulesConfig.enabled && ruleDecision != null && ruleDecision.targets.isEmpty()) {
+                val readBatch = SmsReadBatch.begin(appContext, uniqueId, sender, cleanBody, receivedAt, threadId)
                 val dispatchedStandaloneSmsDirect = enqueueStandaloneSmsDirectIfOutOfRuleScope(
+                    readBatch = readBatch,
                     context = appContext,
                     address = sender,
                     body = cleanBody,
@@ -1930,6 +1921,7 @@ open class IncomingSmsService : Service() {
                     threadId = threadId,
                     rulesConfig = rulesConfig,
                 )
+                readBatch?.seal()
                 Log.i(TAG, "Notification fallback SMS matched 0 rule targets: ${ruleDecision.reason}")
                 if (!dispatchedStandaloneSmsDirect) {
                     // Notification may lack real phone number or SIM slot; release claim and omit
@@ -2021,15 +2013,8 @@ open class IncomingSmsService : Service() {
             val appContext = context.applicationContext
             synchronized(localFallbackLock) {
                 val matchedConv = findMatchingConversation(appContext, address)
-                val effectiveAddress = if (
-                    matchedConv != null &&
-                    matchedConv.phoneNumber.isNotBlank() &&
-                    address.any { !it.isDigit() && it != '+' && it != ' ' && it != '-' }
-                ) {
-                    matchedConv.phoneNumber
-                } else {
-                    address
-                }
+                // Never replace a notification display name with a guessed contact number.
+                val effectiveAddress = address
                 val providerRow = findInboxMessageFromProvider(
                     appContext, cleanBody, receivedAt, effectiveAddress, subscriptionId, structured
                 )
@@ -2123,14 +2108,14 @@ open class IncomingSmsService : Service() {
             address: String,
         ): org.fossify.messages.models.Conversation? {
             val trimmed = address.trim()
-            val withPrefix = if (trimmed.startsWith("+86")) trimmed else "+86$trimmed"
-            val withoutPrefix = if (trimmed.startsWith("+86")) trimmed.removePrefix("+86") else trimmed
+            val canonical = senderKey(trimmed)
+            val alternate = when {
+                canonical.matches(Regex("1[0-9]{10}")) && trimmed == canonical -> "+86$canonical"
+                canonical.isNotBlank() -> canonical
+                else -> trimmed
+            }
             return runCatching {
-                context.conversationsDB.findConversationBySenderOrTitle(
-                    sender = trimmed,
-                    withPrefix = withPrefix,
-                    withoutPrefix = withoutPrefix
-                )
+                context.conversationsDB.findConversationByAddress(trimmed, alternate).singleOrNull()
             }.getOrNull()
         }
 

@@ -758,7 +758,10 @@ class MultiForwardConfig(
      *
      * @return 是否成功落盘；false 表示本次未写入，磁盘保持原样。
      */
-    fun saveChannelInstances(instances: List<ForwardingChannelInstance>): Boolean {
+    fun saveChannelInstances(
+        instances: List<ForwardingChannelInstance>,
+        waitForDisk: Boolean = false,
+    ): Boolean {
         val existingEncryptedById = runCatching {
             val previousRaw = prefs.getString(KEY_CHANNEL_INSTANCES, "[]").orEmpty().ifBlank { "[]" }
             val previous = org.json.JSONArray(previousRaw)
@@ -810,11 +813,24 @@ class MultiForwardConfig(
         }
         // Persist ownership together with the list, including types being deleted.
         // Credentials may stay for backup, but must never recreate/send a removed channel.
+        val typesKey = "instance_managed_legacy_types_v1"
         val managedTypes = managedLegacyChannelTypes() + instances.map { it.channelType }
-        prefs.edit()
+        // Capture both keys before staging writes; commit can change memory despite a disk failure.
+        val previousInstances = if (waitForDisk) prefs.getString(KEY_CHANNEL_INSTANCES, null) else null
+        val previousTypes = if (waitForDisk) prefs.getStringSet(typesKey, null)?.toSet() else null
+        val editor = prefs.edit()
             .putString(KEY_CHANNEL_INSTANCES, array.toString())
-            .putStringSet("instance_managed_legacy_types_v1", managedTypes)
-            .apply()
+            .putStringSet(typesKey, managedTypes)
+        if (waitForDisk) {
+            if (!runCatching { editor.commit() }.getOrDefault(false)) {
+                val rollback = prefs.edit().putString(KEY_CHANNEL_INSTANCES, previousInstances)
+                if (previousTypes == null) rollback.remove(typesKey) else rollback.putStringSet(typesKey, previousTypes)
+                rollback.apply()
+                return false
+            }
+        } else {
+            editor.apply()
+        }
         CredentialHealth.clear(KEY_CHANNEL_INSTANCES)
         return true
     }

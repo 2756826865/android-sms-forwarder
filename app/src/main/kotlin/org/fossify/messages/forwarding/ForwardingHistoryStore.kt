@@ -63,6 +63,19 @@ class ForwardingHistoryStore(context: Context) {
         ).use { it.moveToFirst() }
     }
 
+    /**
+     * A registration is not delivery proof. It does prevent creating a false "no targets"
+     * marker while WorkManager is admitting the original request. Both ranges use the
+     * record_id primary key (owner::channel or owner-child::channel).
+     */
+    internal fun hasRegisteredSmsTarget(owner: String): Boolean = synchronized(lock) {
+        database.rawQuery(
+            """SELECT 1 FROM history WHERE is_test=0 AND
+               ((record_id>=? AND record_id<?) OR (record_id>=? AND record_id<?)) LIMIT 1""",
+            arrayOf("$owner::", "$owner:;", "$owner-", "$owner."),
+        ).use { it.moveToFirst() }
+    }
+
     fun pendingQueueRecords(limit: Int): List<ForwardingHistoryRecord> = synchronized(lock) {
         database.rawQuery("SELECT payload FROM history WHERE is_test = 0 AND status IN ('queued','waiting_network','retry','running','unknown') AND NOT EXISTS (SELECT 1 FROM queue_manual_retry_guard WHERE queue_manual_retry_guard.record_id = history.record_id) ORDER BY queue_checked_at ASC, updated_at ASC LIMIT ?",
             arrayOf(limit.coerceIn(1, 100).toString())).use { cursor -> buildList {
@@ -475,6 +488,7 @@ class ForwardingHistoryStore(context: Context) {
     }
 
     fun clear() = synchronized(lock) {
+        database.delete("history_metadata", "key GLOB 'sms_read_v1:*'", null)
         database.delete("history", "status NOT IN ('queued','waiting_network','retry','running')", null)
         // Keep the migration marker so clearing logs cannot restore the old JSON snapshot.
         notifyChanged()

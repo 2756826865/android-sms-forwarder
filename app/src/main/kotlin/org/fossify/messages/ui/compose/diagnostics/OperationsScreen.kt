@@ -91,7 +91,6 @@ fun OperationsScreen(viewModel: DiagnosticsViewModel, initialSection: String? = 
     onNestedChanged: (Boolean) -> Unit = {}) {
     var section by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
     var overlayOpen by remember { mutableStateOf(false) }
-    var showForwardSettingsDialog by remember { mutableStateOf(false) }
     androidx.compose.runtime.LaunchedEffect(section, overlayOpen) { onNestedChanged(section != null || overlayOpen) }
     androidx.compose.runtime.DisposableEffect(Unit) { onDispose { onNestedChanged(false) } }
     androidx.compose.runtime.LaunchedEffect(navigationRequest) {
@@ -101,11 +100,6 @@ fun OperationsScreen(viewModel: DiagnosticsViewModel, initialSection: String? = 
     val settingsContext = LocalContext.current
     val uiState by viewModel.uiState.collectAsState()
     val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", LocalConfiguration.current.locales[0])
-    if (showForwardSettingsDialog) {
-        org.fossify.messages.ui.compose.forwarding.ForwardSettingsDialog(
-            onDismiss = { showForwardSettingsDialog = false }
-        )
-    }
     if (section == "帮助与反馈") {
         DeveloperHelpPage(onBack = { section = null })
         return
@@ -120,7 +114,6 @@ fun OperationsScreen(viewModel: DiagnosticsViewModel, initialSection: String? = 
         val handleOpen: (String) -> Unit = { target ->
             when (target) {
                 "完整设置" -> openSupportDestination(settingsContext, "app:settings")
-                "转发与双卡总设置" -> showForwardSettingsDialog = true
                 else -> section = target
             }
         }

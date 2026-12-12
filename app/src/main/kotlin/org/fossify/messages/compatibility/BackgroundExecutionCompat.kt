@@ -88,6 +88,11 @@ class BackgroundExecutionCompat(private val profile: DeviceProfile) {
             "电池 → 后台高耗电 → 允许短信转发高耗电运行",
             "允许锁屏显示通知"
         )
+        DeviceBrand.MEIZU -> listOf(
+            "Flyme：请确认当前默认短信应用和短信权限。",
+            "先确认信息是否进入系统短信收件箱；仅有通知不代表应用收到了短信广播。",
+            "记录 Flyme 版本和问题出现的时间，诊断时请勿附上验证码或短信原文。"
+        )
         DeviceBrand.SAMSUNG -> listOf(
             "允许「短信转发」权限",
             "设置 → 电池和设备维护 → 电池 → 后台使用限制 → 短信转发 → 不受限",

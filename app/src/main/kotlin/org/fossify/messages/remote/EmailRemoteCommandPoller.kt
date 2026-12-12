@@ -29,6 +29,7 @@ class EmailRemoteCommandPoller(
     private val networkWakeup = ReconnectWakeup(isOffline)
     private val running = AtomicBoolean(false)
     private var loopThread: Thread? = null
+    private var lastIdWarning: String? = null
     private val activeSocket = java.util.concurrent.atomic.AtomicReference<Socket?>()
 
     private data class ImapLiteral(
@@ -55,17 +56,15 @@ class EmailRemoteCommandPoller(
                     if (processed > 0) {
                         onStatus("已处理 $processed 条邮件指令")
                     }
-                } catch (e: Throwable) {
+                } catch (_: Exception) {
+                    if (!running.get() || !isCurrent()) break
+                    // pollOnce has already reported the failure. Don't rewrite a
+                    // second log/status line on every retry of the same outage.
                     consecutiveErrors++
-                    val errMsg = "IMAP 轮询异常：${e.message ?: e.javaClass.simpleName}"
-                    Log.e(TAG, "Email loop error", e)
-                    onStatus(errMsg)
                 }
 
                 val sleepTime = if (consecutiveErrors > 0) {
-                    val backoff = (intervalMs * (1L shl (consecutiveErrors.coerceAtMost(5) - 1))).coerceIn(intervalMs, 300_000L)
-                    onStatus("连接异常，将在 ${backoff / 1000} 秒后重试 (第 $consecutiveErrors 次退避)")
-                    backoff
+                    (intervalMs * (1L shl (consecutiveErrors.coerceAtMost(5) - 1))).coerceIn(intervalMs, 300_000L)
                 } else {
                     intervalMs
                 }
@@ -101,7 +100,7 @@ class EmailRemoteCommandPoller(
         }
     }
 
-    fun pollOnce(onStatus: (String) -> Unit = {}): Int {
+    fun pollOnce(onStatus: (String) -> Unit = { MultiForwardConfig(context).appendEmailRemoteLog(it) }): Int {
         val repo = RemoteSourceRepository.getInstance(context)
         val instance = sourceInstanceId?.let { repo.getSourceById(it) }
         if (instance == null || !instance.enabled) return 0
@@ -152,14 +151,9 @@ class EmailRemoteCommandPoller(
                 }
 
                 val loginResp = send("LOGIN ${quoteImap(user)} ${quoteImap(pass)}")
-                if (!isTaggedOk(loginResp)) {
-                    val err = "IMAP 登录失败：${loginResp.lastLine}"
-                    config.appendEmailRemoteLog(err)
-                    onStatus(err)
-                    if (isCurrent())
-                        repo.updateConnectionState(instance.id, RemoteSourceConnectionState.ERROR, errorMessage = err)
-                    return 0
-                }
+                // A denied login isn't an empty inbox. Use the same bounded backoff
+                // as other failures, and let the manual connection test report it.
+                check(isTaggedOk(loginResp)) { "IMAP 登录失败：${loginResp.lastLine}" }
 
                 val idResp = send(
                     "ID (\"name\" \"SMS Forwarder\" \"version\" \"${BuildConfig.VERSION_NAME}\" " +
@@ -169,19 +163,13 @@ class EmailRemoteCommandPoller(
                     host.endsWith(".126.com", ignoreCase = true) ||
                     host.endsWith(".yeah.net", ignoreCase = true)
                 ) {
-                    val idAccepted = isTaggedOk(idResp)
-                    if (!idAccepted) {
-                        val err = "网易 IMAP ID 身份声明失败：${idResp.lastLine}"
-                        config.appendEmailRemoteLog(err)
-                        onStatus(err)
-                    }
+                    val warning = if (isTaggedOk(idResp)) null else "网易 IMAP ID 身份声明失败：${idResp.lastLine}"
+                    if (warning != null && warning != lastIdWarning) onStatus(warning)
+                    lastIdWarning = warning
                 }
 
                 val selectResp = send("SELECT INBOX")
                 check(isTaggedOk(selectResp)) { "IMAP SELECT INBOX 失败：${selectResp.lastLine}" }
-                if (isCurrent())
-                    repo.updateConnectionState(instance.id, RemoteSourceConnectionState.READY)
-                onStatus("IMAP 连接就绪，正在检查收件箱…")
                 val uidValidity = selectResp.protocolLines.asSequence()
                     .mapNotNull { UID_VALIDITY_REGEX.find(it)?.groupValues?.getOrNull(1) }
                     .firstOrNull()
@@ -265,13 +253,16 @@ class EmailRemoteCommandPoller(
 
                 send("LOGOUT")
             }
-        } catch (e: Throwable) {
-            Log.e(TAG, "Poll error", e)
+            // A successful SELECT followed by a failed SEARCH/FETCH is not a recovery.
+            if (isCurrent() && repo.updateConnectionState(instance.id, RemoteSourceConnectionState.READY)) {
+                onStatus("IMAP 连接就绪，收件箱检查成功")
+            }
+        } catch (e: Exception) {
             val err = "轮询失败：${e.message ?: e.javaClass.simpleName}"
-            config.appendEmailRemoteLog(err)
-            onStatus(err)
-            if (isCurrent())
-                repo.updateConnectionState(instance.id, RemoteSourceConnectionState.ERROR, errorMessage = err)
+            if (isCurrent() && repo.updateConnectionState(instance.id, RemoteSourceConnectionState.ERROR, errorMessage = err)) {
+                Log.e(TAG, "Poll error", e)
+                onStatus(err)
+            }
             throw e
         } finally {
             if (socket != null) {

@@ -131,7 +131,8 @@ class RemoteSourceRepository internal constructor(
     // 凭据加解密实现可注入：生产走 AndroidKeystoreCipher；
     // 单元测试环境没有 AndroidKeyStore，只有注入直通实现才能覆盖
     // "加密失败即整批弃写"之外的正常读写路径（否则所有保存都会失败）。
-    private val cipher: CredentialCipher = AndroidKeystoreCipher
+    private val cipher: CredentialCipher = AndroidKeystoreCipher,
+    private val connectionClock: () -> Long = System::currentTimeMillis,
 ) {
     private val appContext: Context? = context?.applicationContext
     private val prefs: SharedPreferences = customPrefs 
@@ -143,6 +144,10 @@ class RemoteSourceRepository internal constructor(
 
     private val _sourcesFlow = MutableStateFlow<List<RemoteSourceInstance>>(emptyList())
     val sourcesFlow: StateFlow<List<RemoteSourceInstance>> = _sourcesFlow.asStateFlow()
+
+    // Aligned with _sourcesFlow only after a successful encrypted write, never seeded
+    // from raw prefs (which may contain pre-migration credentials). Guarded by this.
+    private var encryptedConfigs: List<String> = emptyList()
 
     /**
      * 白名单由历史发信记录**自动生成**过的来源 id。
@@ -165,6 +170,7 @@ class RemoteSourceRepository internal constructor(
 
     @Synchronized
     private fun loadFromPrefs() {
+        encryptedConfigs = emptyList()
         val raw = prefs.getString(KEY_SOURCES, "[]").orEmpty()
         val parsed = parseJson(raw)
         val list = parsed
@@ -197,18 +203,23 @@ class RemoteSourceRepository internal constructor(
      *         与 `ChannelRepository.saveChannelInstances` 的"整批中止"语义保持一致。
      */
     @Synchronized
-    private fun persist(list: List<RemoteSourceInstance>): Boolean {
-        val safeList = list
+    private fun persist(list: List<RemoteSourceInstance>, runtimeOnly: Boolean = false): Boolean {
         val array = JSONArray()
-        for (item in safeList) {
-            // 任一来源的敏感字段加密失败 ⇒ 整批中止，连"部分字段写明文"的混合态都不产生。
-            val encryptedConfig = encryptSensitiveConfig(item.configJson) ?: return false
-            val obj = backupJson(item, encryptedConfig)
-            array.put(obj)
+        val configs = ArrayList<String>(list.size)
+        for ((index, item) in list.withIndex()) {
+            // Only runtime metadata may reuse the encrypted snapshot. Configuration
+            // saves and restores still encrypt the entire batch or abort atomically.
+            val previous = if (runtimeOnly) _sourcesFlow.value.getOrNull(index) else null
+            val cached = if (previous != null && previous.id == item.id && previous.configJson == item.configJson) {
+                encryptedConfigs.getOrNull(index)
+            } else null
+            val encryptedConfig = cached ?: encryptSensitiveConfig(item.configJson) ?: return false
+            configs.add(encryptedConfig)
+            array.put(backupJson(item, encryptedConfig))
         }
-        // 全部来源都加密成功后才统一落盘并更新内存态，磁盘与内存永远同构。
         prefs.edit().putString(KEY_SOURCES, array.toString()).apply()
-        _sourcesFlow.value = safeList
+        encryptedConfigs = configs
+        _sourcesFlow.value = list
         return true
     }
 
@@ -517,26 +528,42 @@ class RemoteSourceRepository internal constructor(
         appContext?.let { org.fossify.messages.remote.runtime.RemoteSourceRuntimeManager.getInstance(it).sync() }
     }
 
+    /**
+     * True only for a committed change in state or error detail, not for a heartbeat.
+     * Empty long polls must not rewrite the encrypted configuration or on-disk log.
+     */
     @Synchronized
     fun updateConnectionState(
         id: String,
         state: RemoteSourceConnectionState,
         errorCode: Int = 0,
         errorMessage: String = ""
-    ) {
-        val updated = _sourcesFlow.value.map {
-            if (it.id == id) {
-                it.copy(
-                    connectionState = state,
-                    lastErrorCode = errorCode,
-                    lastErrorMessage = errorMessage,
-                    lastConnectedAt = if (state == RemoteSourceConnectionState.READY || state == RemoteSourceConnectionState.AUTHENTICATED) {
-                        System.currentTimeMillis()
-                    } else it.lastConnectedAt
-                )
-            } else it
+    ): Boolean {
+        val current = getSourceById(id) ?: return false
+        val changed = current.connectionState != state || current.lastErrorCode != errorCode ||
+            current.lastErrorMessage != errorMessage
+        val connected = state == RemoteSourceConnectionState.READY || state == RemoteSourceConnectionState.AUTHENTICATED
+        val connectedAt = if (connected) connectionClock() else current.lastConnectedAt
+        if (!changed) {
+            if (!connected) return false
+            val elapsed = connectedAt - current.lastConnectedAt
+            if (current.lastConnectedAt > 0L && elapsed in 0L until HEARTBEAT_INTERVAL_MS) return false
         }
-        persist(updated)
+
+        val updated = _sourcesFlow.value.map {
+            if (it.id != id) it else it.copy(
+                connectionState = state,
+                lastErrorCode = errorCode,
+                lastErrorMessage = errorMessage,
+                lastConnectedAt = connectedAt,
+            )
+        }
+        if (changed) return persist(updated, runtimeOnly = true)
+
+        // Coalesce a healthy source's timestamp in memory. The next real event
+        // checkpoints it; lastMessageAt and rate-limit reservations are never deferred.
+        _sourcesFlow.value = updated
+        return false
     }
 
     @Synchronized
@@ -547,7 +574,7 @@ class RemoteSourceRepository internal constructor(
         val updated = _sourcesFlow.value.map {
             if (it.id == id) it.copy(lastMessageAt = now) else it
         }
-        persist(updated)
+        persist(updated, runtimeOnly = true)
     }
 
     fun isRateLimited(id: String): Boolean {
@@ -574,7 +601,7 @@ class RemoteSourceRepository internal constructor(
         prefs.edit().putString(rateKey(id), JSONArray(recent + now).toString()).apply()
         persist(_sourcesFlow.value.map {
             if (it.id == id) it.copy(lastMessageAt = now) else it
-        })
+        }, runtimeOnly = true)
         return true
     }
 
@@ -1127,6 +1154,7 @@ class RemoteSourceRepository internal constructor(
             "appSecret", "pass", "password", "token", "botId"
         )
 
+        private const val HEARTBEAT_INTERVAL_MS = 15 * 60 * 1000L
         private const val HOUR_MS = 60 * 60 * 1000L
         private const val DAY_MS = 24 * HOUR_MS
 

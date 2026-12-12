@@ -18,6 +18,6 @@ class RemoteSourceRepository {
     val sources=mutableMapOf<String,RemoteSourceInstance>()
     fun getSourceById(id:String)=sources[id]
     fun getEnabledSources()=sources.values.filter { it.enabled }
-    fun updateConnectionState(id:String,state:RemoteSourceConnectionState,errorMessage:String="",errorCode:Int=0) {}
+    fun updateConnectionState(id:String,state:RemoteSourceConnectionState,errorCode:Int=0,errorMessage:String="") = true
     companion object { val instance=RemoteSourceRepository(); fun getInstance(context:Context)=instance }
 }

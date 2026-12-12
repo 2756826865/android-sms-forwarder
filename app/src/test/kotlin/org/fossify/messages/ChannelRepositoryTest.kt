@@ -186,7 +186,56 @@ class ChannelRepositoryTest {
         CredentialHealth.clearAll()
     }
 
-    private fun createFakeSharedPrefs(initialPrefs: Map<String, Any> = emptyMap()): SharedPreferences {
+    @Test
+    fun failedEditToggleAndDeleteKeepOriginalPreferencesAndObservedState() {
+        var canCommit = true
+        val prefs = createFakeSharedPrefs(canCommit = { canCommit })
+        val config = MultiForwardConfig(customPrefs = prefs, cipher = PlaintextCipher)
+        val repo = ChannelRepository(multiConfig = config)
+        val original = ForwardingChannelInstance(
+            id = "member", name = "original", enabled = true, channelType = ForwardingChannels.PUSHPLUS,
+            configJson = """{"token":"dummy"}""",
+        )
+        assertTrue(repo.saveInstance(original))
+        canCommit = false
+        assertFalse(repo.saveInstance(original.copy(name = "changed")))
+        assertFalse(repo.toggleInstanceEnabled(original.id, false))
+        assertFalse(repo.deleteInstance(original.id))
+        assertFalse(repo.toggleInstanceEnabled("unknown", true))
+        assertEquals(listOf(original), repo.instancesFlow.value)
+        assertEquals(listOf(original), config.channelInstances())
+        canCommit = true
+        assertTrue(repo.toggleInstanceEnabled(original.id, false))
+        assertFalse(repo.instancesFlow.value.single().enabled)
+        assertTrue(repo.deleteInstance(original.id))
+        assertTrue(config.channelInstances().isEmpty())
+    }
+
+    @Test
+    fun catalogMigrationEitherReplacesOnceOrPreservesTheOriginal() {
+        var canCommit = false
+        val config = MultiForwardConfig(customPrefs = createFakeSharedPrefs(canCommit = { canCommit }), cipher = PlaintextCipher)
+        val original = ForwardingChannelInstance(
+            id = "catalog:sample", name = "sample", enabled = false, channelType = ForwardingChannels.PUSHPLUS,
+            configJson = """{"token":"dummy"}""",
+        )
+        assertTrue(config.saveChannelInstances(listOf(original)))
+        val repo = ChannelRepository(multiConfig = config)
+        assertFalse(repo.migrateCatalogIds())
+        assertEquals(listOf(original), config.channelInstances())
+        canCommit = true
+        assertTrue(repo.migrateCatalogIds())
+        val migrated = config.channelInstances().single()
+        assertFalse(migrated.id.startsWith("catalog:"))
+        assertEquals(original.copy(id = migrated.id), migrated)
+        assertTrue(repo.migrateCatalogIds())
+        assertEquals(listOf(migrated), repo.instancesFlow.value)
+    }
+
+    private fun createFakeSharedPrefs(
+        initialPrefs: Map<String, Any> = emptyMap(),
+        canCommit: () -> Boolean = { true },
+    ): SharedPreferences {
         val prefsMap = HashMap<String, Any>(initialPrefs)
 
         val editorProxy = Proxy.newProxyInstance(
@@ -216,7 +265,8 @@ class ChannelRepositoryTest {
                     prefsMap.remove(args[0] as String)
                     proxy
                 }
-                "apply", "commit" -> true
+                "apply" -> true
+                "commit" -> canCommit()
                 else -> proxy
             }
         } as SharedPreferences.Editor

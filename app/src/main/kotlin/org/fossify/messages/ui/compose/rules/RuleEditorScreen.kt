@@ -125,7 +125,15 @@ fun RuleEditorScreen(
                 },
                 actions = {
                     Button(
-                        onClick = { viewModel.saveRule() },
+                        onClick = {
+                            if (!viewModel.saveRule()) {
+                                // The failing field may be off-screen in this long form.
+                                val errors = viewModel.uiState.value
+                                val message = errors.nameError ?: errors.conditionError ?: errors.actionError
+                                    ?: errors.dndError ?: "未保存，请检查必填项"
+                                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                            }
+                        },
                         colors = ButtonDefaults.buttonColors(containerColor = BrandGreen),
                         shape = RoundedCornerShape(14.dp),
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),

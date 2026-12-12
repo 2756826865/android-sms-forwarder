@@ -13,6 +13,28 @@ internal class SmsForwardingProof(context: Context) {
     private val app = context.applicationContext
     private val db get() = SmsIngressDatabase.get(app).writableDatabase
 
+    /**
+     * Filtering and pausing are terminal decisions, not a missing queue entry. Record before any
+     * scan checkpoint / journal completion. The dedicated key distinguishes a veto from admission.
+     */
+    fun vetoed(owner: String, receivedAt: Long, filtered: Boolean = false): Boolean {
+        val key = "sms-veto:$owner"
+        if (!filtered && !org.fossify.messages.forwarding.ForwardingPauseController.blocksReceipt(app, receivedAt)) {
+            return db.rawQuery("SELECT 1 FROM ingress_forwarding_proof WHERE work_id=?", arrayOf(key))
+                .use { it.moveToFirst() }
+        }
+        val database = db
+        database.beginTransaction()
+        try {
+            record(key)
+            record(owner)
+            database.setTransactionSuccessful()
+        } finally {
+            database.endTransaction()
+        }
+        return true
+    }
+
     /** Consume a verified notification once, even across scan pages or restarts. */
     fun pairNotification(root: String, owner: String): Boolean {
         val database = db
@@ -40,8 +62,9 @@ internal class SmsForwardingProof(context: Context) {
     fun hasAny(owner: String): Boolean =
         db.rawQuery(
             """SELECT 1 FROM ingress_forwarding_proof
-               WHERE work_id=? OR substr(work_id,1,?)=? LIMIT 1""".trimIndent(),
-            arrayOf(owner, (owner.length + 1).toString(), "$owner-"),
+               WHERE work_id=? OR (work_id>=? AND work_id<?) LIMIT 1""".trimIndent(),
+            // '-' (45) immediately precedes '.' (46): an exact indexed prefix range, not LIKE.
+            arrayOf(owner, "$owner-", "$owner."),
         ).use { it.moveToFirst() }
 
     /**

@@ -22,6 +22,7 @@ import java.util.Locale
 object ForwardingPauseController {
     private const val PREFS_NAME = "multi_forward_config"
     private const val KEY_PAUSED_UNTIL_MS = "forwarding_paused_until_ms"
+    private const val KEY_WINDOWS = "sms_pause_windows_v1"
     const val DEFAULT_PAUSE_DURATION_MS = 60 * 60 * 1000L // 1 hour
 
     private val _pausedUntilFlow = MutableStateFlow(0L)
@@ -48,6 +49,24 @@ object ForwardingPauseController {
         return until > nowMs
     }
 
+    /** Preserve a pause across delayed delivery, manual resume and process death. */
+    @Synchronized
+    internal fun blocksReceipt(context: Context, receivedAt: Long, now: Long = System.currentTimeMillis()): Boolean {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return isPaused(prefs, now) || windows(prefs).contains(receivedAt)
+    }
+
+    private fun windows(prefs: SharedPreferences): PauseWindows {
+        val encoded = prefs.getString(KEY_WINDOWS, null)
+        return PauseWindows(encoded).also { history ->
+            // Before v1 only the end of the one-hour quick switch was saved.
+            val until = prefs.getLong(KEY_PAUSED_UNTIL_MS, 0L)
+            if (encoded == null && until > 0) {
+                history.open((until - DEFAULT_PAUSE_DURATION_MS).coerceAtLeast(0), until)
+            }
+        }
+    }
+
     fun pauseFor(
         context: Context,
         durationMs: Long = DEFAULT_PAUSE_DURATION_MS,
@@ -60,13 +79,15 @@ object ForwardingPauseController {
         return until
     }
 
+    @Synchronized
     internal fun pauseFor(
         prefs: SharedPreferences,
         durationMs: Long = DEFAULT_PAUSE_DURATION_MS,
         nowMs: Long = System.currentTimeMillis(),
     ): Long {
         val until = nowMs + durationMs.coerceAtLeast(60_000L)
-        prefs.edit().putLong(KEY_PAUSED_UNTIL_MS, until).commit()
+        val history = windows(prefs).apply { open(nowMs, until) }
+        prefs.edit().putLong(KEY_PAUSED_UNTIL_MS, until).putString(KEY_WINDOWS, history.encode()).commit()
         _pausedUntilFlow.value = until
         return until
     }
@@ -78,8 +99,10 @@ object ForwardingPauseController {
         notifyTileChanged(appContext)
     }
 
+    @Synchronized
     internal fun resumeNow(prefs: SharedPreferences) {
-        prefs.edit().putLong(KEY_PAUSED_UNTIL_MS, 0L).commit()
+        val history = windows(prefs).apply { close(System.currentTimeMillis()) }
+        prefs.edit().putLong(KEY_PAUSED_UNTIL_MS, 0L).putString(KEY_WINDOWS, history.encode()).commit()
         _pausedUntilFlow.value = 0L
     }
 

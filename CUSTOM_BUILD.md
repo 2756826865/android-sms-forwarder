@@ -48,7 +48,7 @@
 
 ## 构建
 
-需要 JDK 17、Android SDK 36 和可访问 Google Maven/Maven Central 的网络环境。
+需要 JDK 17、Android SDK Platform 37.0（API 37）和可访问 Google Maven、Maven Central 及项目声明仓库的网络环境。使用 CI 或 Android SDK Manager 安装对应工具，不降级 compileSdk/targetSdk。
 
 ```bash
 # 编译 Debug APK

@@ -70,40 +70,45 @@ class ChannelRepository internal constructor(
             (includeGroups || it.channelType != ForwardingChannels.CHANNEL_GROUP) }
     }
 
-    fun saveInstance(instance: ForwardingChannelInstance) = synchronized(lock) {
+    /** UI edits run on Dispatchers.IO. Only publish a confirmed write to observers. */
+    private fun commitInstances(current: List<ForwardingChannelInstance>): Boolean {
+        if (!multiConfig.saveChannelInstances(current, waitForDisk = true)) return false
+        _instancesFlow.value = current
+        return true
+    }
+
+    fun saveInstance(instance: ForwardingChannelInstance): Boolean = synchronized(lock) {
         val current = multiConfig.channelInstances().toMutableList()
         val index = current.indexOfFirst { it.id == instance.id }
-        if (index >= 0) {
-            current[index] = instance
-        } else {
-            current.add(instance)
-        }
-        // 落盘失败则不改内存态：避免 UI 显示"已保存"而磁盘仍是旧值。
-        if (multiConfig.saveChannelInstances(current)) {
-            _instancesFlow.value = current
-        }
+        if (index >= 0) current[index] = instance else current.add(instance)
+        commitInstances(current)
     }
 
     fun deleteInstance(id: String): Boolean = synchronized(lock) {
         val current = multiConfig.channelInstances().toMutableList()
-        val removed = current.removeAll { it.id == id }
-        if (!removed) return@synchronized false
-        // Report failure as well as preserving memory when credentials cannot be saved.
-        if (!multiConfig.saveChannelInstances(current)) return@synchronized false
-        _instancesFlow.value = current
-        true
+        if (!current.removeAll { it.id == id }) return@synchronized false
+        commitInstances(current)
     }
 
-    fun toggleInstanceEnabled(id: String, enabled: Boolean) = synchronized(lock) {
+    fun toggleInstanceEnabled(id: String, enabled: Boolean): Boolean = synchronized(lock) {
         val current = multiConfig.channelInstances().toMutableList()
         val index = current.indexOfFirst { it.id == id }
-        if (index >= 0) {
-            current[index] = current[index].copy(enabled = enabled)
-            // 落盘失败则不改内存态：避免 UI 开关回弹成已保存状态而磁盘仍是旧值。
-            if (multiConfig.saveChannelInstances(current)) {
-                _instancesFlow.value = current
-            }
+        if (index < 0) return@synchronized false
+        current[index] = current[index].copy(enabled = enabled)
+        commitInstances(current)
+    }
+
+    /** Replace legacy placeholders in one write. Never delete the original after a failed insert. */
+    internal fun migrateCatalogIds(): Boolean = synchronized(lock) {
+        val current = multiConfig.channelInstances()
+        if (current.none { it.id.startsWith("catalog:") }) return@synchronized true
+        // An unavailable key must not turn encrypted data into an empty record with a new ID.
+        if (current.any { it.id.startsWith("catalog:") && (it.configJson.isBlank() || it.configJson == "{}") }) {
+            return@synchronized false
         }
+        commitInstances(current.map { item ->
+            if (item.id.startsWith("catalog:")) item.copy(id = UUID.randomUUID().toString()) else item
+        })
     }
 
     /**

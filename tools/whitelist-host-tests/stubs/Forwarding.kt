@@ -11,7 +11,7 @@ class MultiForwardConfig(context:Context) {
 }
 
 class MqttRemoteClient(context:Context,sourceInstanceId:String,brokerUrl:String,commandTopic:String,
-    replyTopic:String,username:String,password:String,qos:Int) {
+    replyTopic:String,username:String,password:String,qos:Int,isOffline: () -> Boolean = { false }) {
     fun start() {}
     fun stop() {}
     fun onNetworkChanged() {}

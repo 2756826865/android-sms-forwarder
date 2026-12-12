@@ -179,7 +179,7 @@ fun ConversationsScreen(
                     context.startActivity(Intent(context, NewConversationActivity::class.java))
                 },
                 containerColor = BrandGreen,
-                contentColor = Color.White,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
                 shape = CircleShape,
                 modifier = Modifier
                     .padding(bottom = org.fossify.messages.ui.compose.navigation.LocalGatewayBottomPadding.current)
@@ -188,7 +188,7 @@ fun ConversationsScreen(
                 Icon(
                     painter = painterResource(id = org.fossify.commons.R.drawable.ic_plus_vector),
                     contentDescription = "新建会话",
-                    tint = Color.White,
+                    tint = MaterialTheme.colorScheme.onPrimary,
                     modifier = Modifier.size(24.dp)
                 )
             }
@@ -796,7 +796,7 @@ fun ConversationItem(
                             ) {
                                 Text(
                                     text = if (conversation.unreadCount > 99) "99+" else conversation.unreadCount.toString(),
-                                    color = Color.White,
+                                    color = MaterialTheme.colorScheme.onPrimary,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold
                                 )

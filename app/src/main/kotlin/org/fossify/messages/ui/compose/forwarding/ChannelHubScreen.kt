@@ -74,7 +74,10 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.fossify.messages.forwarding.ChannelTestSender
 import org.fossify.messages.forwarding.ForwardingChannelInstance
 import org.fossify.messages.forwarding.ForwardingChannels
@@ -554,16 +557,42 @@ fun ChannelHubScreen(
     val channelRepo = remember { ChannelRepository.getInstance(context) }
     val instances by channelRepo.instancesFlow.collectAsState()
 
-    // 兼容此前错误落库的 catalog: 占位 ID：进入页面即转换为可启停、可测试的真实实例。
+    var writing by remember { mutableStateOf(false) }
+    val appContext = context.applicationContext
+
+    fun writeChannel(
+        success: String,
+        persist: () -> Boolean,
+        afterCommit: () -> Unit,
+        close: () -> Unit = {},
+    ) {
+        if (writing) return
+        writing = true
+        scope.launch {
+            try {
+                // A completed primary write still needs its linked updates if this screen is closed.
+                val outcome = withContext(Dispatchers.IO + NonCancellable) {
+                    commitChannelEdit(persist, afterCommit)
+                }
+                val message = when (outcome) {
+                    ChannelEditOutcome.FAILED -> "通道更改未保存，请检查设备存储和密钥状态后重试。"
+                    ChannelEditOutcome.PARTIAL -> "通道已更改，但关联设置未全部更新，请核对。"
+                    ChannelEditOutcome.SAVED -> success
+                }
+                if (outcome != ChannelEditOutcome.FAILED) close()
+                Toast.makeText(appContext, message, Toast.LENGTH_LONG).show()
+            } finally {
+                writing = false
+            }
+        }
+    }
+
     LaunchedEffect(instances) {
-        instances.filter { it.id.startsWith("catalog:") }.forEach { staleInstance ->
-            channelRepo.saveInstance(
-                staleInstance.copy(
-                    id = UUID.randomUUID().toString(),
-                    enabled = true
-                )
-            )
-            channelRepo.deleteInstance(staleInstance.id)
+        if (instances.any { it.id.startsWith("catalog:") }) {
+            val migrated = withContext(Dispatchers.IO) {
+                runCatching { channelRepo.migrateCatalogIds() }.getOrDefault(false)
+            }
+            if (!migrated) Toast.makeText(context, "部分旧通道暂未迁移，原配置已保留。", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -584,16 +613,19 @@ fun ChannelHubScreen(
         onDispose { onInlineEditorVisibilityChanged(false) }
     }
 
-    androidx.activity.compose.BackHandler(
-        enabled = (primaryTab == "toolbox" && isEditingInlineRule) ||
-            (primaryTab == "toolbox" && activeTool != null) ||
-            primaryTab != "channels"
-    ) {
-        when {
-            primaryTab == "toolbox" && isEditingInlineRule -> isEditingInlineRule = false
-            primaryTab == "toolbox" && activeTool != null -> activeTool = null
-            else -> primaryTab = "channels"
-        }
+    // Keep every way out of the editor behind its own unsaved-changes confirmation.
+    // The hub header, classic back arrow and tab buttons must not discard its remembered draft.
+    if (isEditingInlineRule) {
+        org.fossify.messages.ui.compose.rules.RuleEditorScreen(
+            ruleId = inlineRuleId,
+            onNavigateBack = { isEditingInlineRule = false },
+        )
+        return
+    }
+
+    androidx.activity.compose.BackHandler(enabled = primaryTab != "channels") {
+        if (primaryTab == "toolbox" && activeTool != null) activeTool = null
+        else primaryTab = "channels"
     }
 
     var testingStates by remember { mutableStateOf(mapOf<String, Boolean>()) }
@@ -723,6 +755,7 @@ fun ChannelHubScreen(
                             showFullTutorialDialog = true
                         }
                         Button(
+                            enabled = !writing,
                             onClick = {
                                 initialAddChannelType = ForwardingChannels.WECOM_BOT
                                 isAddingNew = true
@@ -732,7 +765,7 @@ fun ChannelHubScreen(
                             modifier = Modifier.height(34.dp),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
                         ) {
-                            Text("+ 添加", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1, softWrap = false)
+                            Text("+ 添加", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onPrimary, maxLines = 1, softWrap = false)
                         }
                     }
                 }
@@ -907,49 +940,38 @@ fun ChannelHubScreen(
                     } else {
                         val currentToolMeta = toolItems.firstOrNull { it.key == activeTool }
                         Column(modifier = Modifier.fillMaxSize()) {
-                            if (!isEditingInlineRule) {
-                                Surface(
-                                    color = androidx.compose.material3.MaterialTheme.colorScheme.surface,
-                                    border = BorderStroke(0.5.dp, if (isDark) DarkOutline else OutlineSoft),
-                                    modifier = Modifier.fillMaxWidth()
+                            Surface(
+                                color = androidx.compose.material3.MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(0.5.dp, if (isDark) DarkOutline else OutlineSoft),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        TextButton(onClick = { activeTool = null }) {
-                                            Text("‹ 返回工具箱", color = BrandGreen, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                                        }
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text(
-                                            text = "${currentToolMeta?.emoji.orEmpty()} ${currentToolMeta?.title.orEmpty()}",
-                                            fontSize = 15.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = primaryTextColor
-                                        )
+                                    TextButton(onClick = { activeTool = null }) {
+                                        Text("‹ 返回工具箱", color = BrandGreen, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                                     }
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "${currentToolMeta?.emoji.orEmpty()} ${currentToolMeta?.title.orEmpty()}",
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = primaryTextColor
+                                    )
                                 }
                             }
                             when (activeTool) {
-                                "rules" -> {
-                                    if (isEditingInlineRule) {
-                                        org.fossify.messages.ui.compose.rules.RuleEditorScreen(
-                                            ruleId = inlineRuleId,
-                                            onNavigateBack = { isEditingInlineRule = false }
-                                        )
-                                    } else {
-                                        org.fossify.messages.ui.compose.rules.RuleManagementScreen(
-                                            onNavigateBack = null,
-                                            embedded = true,
-                                            onNavigateToEditor = { id ->
-                                                inlineRuleId = id
-                                                isEditingInlineRule = true
-                                            }
-                                        )
+                                "rules" -> org.fossify.messages.ui.compose.rules.RuleManagementScreen(
+                                    onNavigateBack = null,
+                                    embedded = true,
+                                    onNavigateToEditor = { id ->
+                                        inlineRuleId = id
+                                        isEditingInlineRule = true
                                     }
-                                }
+                                )
                                 "templates" -> RuleStudioScreen(embeddedTemplateOnly = true)
                                 "auto_reply" -> AutoReplyEmbeddedScreen()
                                 "missed_call" -> MissedCallEmbeddedScreen()
@@ -1091,21 +1113,26 @@ fun ChannelHubScreen(
 
                                             Switch(
                                                 checked = instance.enabled,
+                                                enabled = !writing,
                                                 onCheckedChange = { targetState ->
-                                                    channelRepo.toggleInstanceEnabled(instance.id, targetState)
-                                                    if (instance.channelType == ForwardingChannels.DINGTALK) {
-                                                        val remoteRepo = RemoteSourceRepository.getInstance(context)
-                                                        val linkedId = linkedDingTalkSourceId(instance.id)
-                                                        if (remoteRepo.getSourceById(linkedId) != null) {
-                                                            remoteRepo.toggleEnabled(linkedId, targetState)
-                                                        } else {
-                                                            syncLinkedDingTalkSource(context, instance.copy(enabled = targetState))
-                                                        }
-                                                    }
-                                                    Toast.makeText(context, "【${instance.name}】已${if (targetState) "启用" else "停用"}", Toast.LENGTH_SHORT).show()
+                                                    writeChannel(
+                                                        success = "【${instance.name}】已${if (targetState) "启用" else "停用"}",
+                                                        persist = { channelRepo.toggleInstanceEnabled(instance.id, targetState) },
+                                                        afterCommit = {
+                                                            if (instance.channelType == ForwardingChannels.DINGTALK) {
+                                                                val remoteRepo = RemoteSourceRepository.getInstance(appContext)
+                                                                val linkedId = linkedDingTalkSourceId(instance.id)
+                                                                if (remoteRepo.getSourceById(linkedId) != null) {
+                                                                    remoteRepo.toggleEnabled(linkedId, targetState)
+                                                                } else {
+                                                                    syncLinkedDingTalkSource(appContext, instance.copy(enabled = targetState))
+                                                                }
+                                                            }
+                                                        },
+                                                    )
                                                 },
                                                 colors = SwitchDefaults.colors(
-                                                    checkedThumbColor = Color.White,
+                                                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
                                                     checkedTrackColor = BrandGreen
                                                 )
                                             )
@@ -1143,6 +1170,7 @@ fun ChannelHubScreen(
 
                                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                                 OutlinedButton(
+                                                    enabled = !writing,
                                                     onClick = { instanceToDelete = instance },
                                                     shape = RoundedCornerShape(12.dp),
                                                     border = BorderStroke(1.dp, GatewayRed.copy(alpha = 0.4f)),
@@ -1153,6 +1181,7 @@ fun ChannelHubScreen(
                                                 }
 
                                                 OutlinedButton(
+                                                    enabled = !writing,
                                                     onClick = { editingInstance = instance },
                                                     shape = RoundedCornerShape(12.dp),
                                                     border = BorderStroke(1.dp, if (isDark) DarkOutline else OutlineSoft),
@@ -1185,9 +1214,9 @@ fun ChannelHubScreen(
                                                     enabled = !isTesting
                                                 ) {
                                                     if (isTesting) {
-                                                        CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 2.dp, color = Color.White)
+                                                        CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
                                                     } else {
-                                                        Text("测试", fontSize = 11.5.sp, color = Color.White, fontWeight = FontWeight.Bold)
+                                                        Text("测试", fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.Bold)
                                                     }
                                                 }
                                             }
@@ -1200,11 +1229,8 @@ fun ChannelHubScreen(
                         // 可折叠「添加新通道」分类目录（左侧 weight(1f) 保证右侧「展开 ▼」绝不折行）
                         item(key = "channel_directory_header") {
                             Surface(
-                                onClick = {
-                                    if (configuredInstances.isNotEmpty()) {
-                                        showChannelDirectory = !showChannelDirectory
-                                    }
-                                },
+                                enabled = configuredInstances.isNotEmpty(),
+                                onClick = { showChannelDirectory = !showChannelDirectory },
                                 shape = RoundedCornerShape(16.dp),
                                 color = BrandGreen.copy(alpha = if (isDark) 0.16f else 0.08f),
                                 border = BorderStroke(1.dp, BrandGreen.copy(alpha = 0.32f)),
@@ -1262,6 +1288,7 @@ fun ChannelHubScreen(
                                 ) {
                                     pair.forEach { def ->
                                         Surface(
+                                            enabled = !writing,
                                             onClick = {
                                                 initialAddChannelType = def.type
                                                 isAddingNew = true
@@ -1315,44 +1342,23 @@ fun ChannelHubScreen(
         ForwardSettingsDialog(onDismiss = { showForwardSettingsDialog = false })
     }
 
-    // 新增通道实例弹窗
-    if (isAddingNew) {
+    if (isAddingNew || editingInstance != null) {
+        fun closeEditor() {
+            isAddingNew = false
+            editingInstance = null
+        }
         InstanceEditorDialog(
-            existingInstance = null,
+            existingInstance = editingInstance,
             initialChannelType = initialAddChannelType,
-            onDismiss = { isAddingNew = false },
-            onSaved = { newInst ->
-                channelRepo.saveInstance(newInst)
-                syncLinkedDingTalkSource(context, newInst)
-                Toast.makeText(context, "通道实例【${newInst.name}】已成功添加！", Toast.LENGTH_SHORT).show()
-                isAddingNew = false
-            }
-        )
-    }
-
-    // 编辑通道实例弹窗
-    editingInstance?.let { target ->
-        InstanceEditorDialog(
-            existingInstance = target,
-            onDismiss = { editingInstance = null },
-            onSaved = { updatedInst ->
-                // “全部通道”中的 catalog: 项只是未配置目录卡。首次保存时必须
-                // 转换为真实实例，否则页面会继续把它当作占位项，隐藏开关和测试按钮。
-                val savedInstance = if (target.id.startsWith("catalog:")) {
-                    updatedInst.copy(
-                        id = UUID.randomUUID().toString(),
-                        enabled = true
-                    )
-                } else {
-                    updatedInst
-                }
-                channelRepo.saveInstance(savedInstance)
-                syncLinkedDingTalkSource(context, savedInstance)
-                if (target.id.startsWith("catalog:")) {
-                    channelRepo.deleteInstance(target.id)
-                }
-                Toast.makeText(context, "通道实例【${savedInstance.name}】配置已更新！", Toast.LENGTH_SHORT).show()
-                editingInstance = null
+            saving = writing,
+            onDismiss = { if (!writing) closeEditor() },
+            onSaved = { instance ->
+                writeChannel(
+                    success = "通道实例【${instance.name}】已${if (isAddingNew) "添加" else "更新"}",
+                    persist = { channelRepo.saveInstance(instance) },
+                    afterCommit = { syncLinkedDingTalkSource(appContext, instance) },
+                    close = { closeEditor() },
+                )
             }
         )
     }
@@ -1361,7 +1367,7 @@ fun ChannelHubScreen(
     instanceToDelete?.let { inst ->
         val referencingRules = remember(inst.id) { channelRepo.getReferencingRules(inst.id) }
         AlertDialog(
-            onDismissRequest = { instanceToDelete = null },
+            onDismissRequest = { if (!writing) instanceToDelete = null },
             title = { Text("删除通道？") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1381,13 +1387,17 @@ fun ChannelHubScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        channelRepo.deleteInstance(inst.id)
-                        deleteLinkedDingTalkSource(context, inst)
-                        pruneDeletedChannelReferences(context, inst.id)
-                        Toast.makeText(context, "已删除通道实例【${inst.name}】", Toast.LENGTH_SHORT).show()
-                        instanceToDelete = null
+                        writeChannel(
+                            success = "已删除通道实例【${inst.name}】",
+                            persist = { channelRepo.deleteInstance(inst.id) },
+                            afterCommit = {
+                                deleteLinkedDingTalkSource(appContext, inst)
+                                pruneDeletedChannelReferences(appContext, inst.id)
+                            },
+                            close = { instanceToDelete = null },
+                        )
                     },
-                    enabled = referencingRules.isEmpty(),
+                    enabled = !writing && referencingRules.isEmpty(),
                     colors = ButtonDefaults.buttonColors(containerColor = GatewayRed)
                 ) {
                     Text(
@@ -1397,7 +1407,7 @@ fun ChannelHubScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { instanceToDelete = null }) { Text("取消") }
+                TextButton(enabled = !writing, onClick = { instanceToDelete = null }) { Text("取消") }
             }
         )
     }
@@ -1465,6 +1475,7 @@ fun InstanceEditorDialog(
     onDismiss: () -> Unit,
     onSaved: (ForwardingChannelInstance) -> Unit,
     initialChannelType: String = ForwardingChannels.WECOM_BOT,
+    saving: Boolean = false,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1688,7 +1699,7 @@ fun InstanceEditorDialog(
         ForwardingChannels.DISCORD, ForwardingChannels.TENCENT_CLOUD -> f1.isNotBlank()
         ForwardingChannels.EMAIL -> listOf(f1, f2, f3, f4).all { it.isNotBlank() } &&
             emailPort.toIntOrNull()?.let { it in 1..65535 } == true
-        ForwardingChannels.CHANNEL_GROUP -> groupMembers.isNotEmpty() && groupMembers.size <= 16
+        ForwardingChannels.CHANNEL_GROUP -> groupMembers.isNotEmpty() && groupMembers.size <= MAX_GROUP_MEMBERS
         ForwardingChannels.SMS_DIRECT -> f1.isNotBlank()
         ForwardingChannels.CUSTOM_WEBHOOK -> f1.isNotBlank() &&
             customWebhookMethod.uppercase() in setOf("GET", "POST", "PUT") &&
@@ -2282,8 +2293,14 @@ fun InstanceEditorDialog(
                                 TextButton(onClick = { groupMembers = groupMembers.filterNot { it == id } }) { Text("移除") }
                             }
                         }
+                        if (groupMembers.size >= MAX_GROUP_MEMBERS) {
+                            Text("已达到 ${MAX_GROUP_MEMBERS} 个成员上限，移除成员后可继续添加。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                         groupCandidates.filterNot { it.id in groupMembers }.forEach { item ->
-                            TextButton(onClick = { if (groupMembers.size < 16) groupMembers = groupMembers + item.id }) {
+                            TextButton(
+                                enabled = groupMembers.size < MAX_GROUP_MEMBERS,
+                                onClick = { groupMembers = addGroupMember(groupMembers, item.id) },
+                            ) {
                                 Text("＋ ${item.name}${if (!item.enabled) "（已停用）" else ""}")
                             }
                         }
@@ -2486,14 +2503,14 @@ fun InstanceEditorDialog(
         confirmButton = {
             Button(
                 onClick = { onSaved(currentInstance()) },
-                enabled = !isTesting && hasRequiredConfiguration()
+                enabled = !saving && !isTesting && hasRequiredConfiguration()
             ) {
-                Text("保存实例")
+                Text(if (saving) "保存中…" else "保存实例")
             }
         },
         dismissButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(onClick = onDismiss, enabled = !isTesting) { Text("取消") }
+                TextButton(onClick = onDismiss, enabled = !saving && !isTesting) { Text("取消") }
                 OutlinedButton(
                     onClick = {
                         val snapshot = currentInstance()
@@ -2512,7 +2529,7 @@ fun InstanceEditorDialog(
                             }
                         }
                     },
-                    enabled = !isTesting && hasRequiredConfiguration()
+                    enabled = !saving && !isTesting && hasRequiredConfiguration()
                 ) {
                     if (isTesting) {
                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)

@@ -146,7 +146,9 @@ interface MessagesDao {
     @Query("SELECT * FROM messages WHERE type = 1 AND is_mms = 0 AND date BETWEEN :fromSeconds AND :toSeconds")
     fun getInboxSmsBetween(fromSeconds: Int, toSeconds: Int): List<Message>
 
-    @Query("SELECT * FROM messages WHERE type = 1 AND is_mms = 0 AND id >= :syntheticBase AND date BETWEEN :fromSeconds AND :toSeconds")
+    @Query("""SELECT m.* FROM messages m WHERE m.type=1 AND m.is_mms=0 AND m.is_scheduled=0
+        AND m.id>=:syntheticBase AND m.date BETWEEN :fromSeconds AND :toSeconds
+        AND NOT EXISTS(SELECT 1 FROM recycle_bin_messages r WHERE r.id=m.id AND r.is_mms=m.is_mms)""")
     fun getSyntheticMessagesBetween(syntheticBase: Long, fromSeconds: Int, toSeconds: Int): List<Message>
 
     @Query("UPDATE messages SET read = 1 WHERE id = :id")

@@ -2,6 +2,7 @@ package org.fossify.messages.forwarding
 
 import android.content.Context
 import android.util.Log
+import org.fossify.messages.remote.ReconnectWakeup
 import org.fossify.messages.remote.RemoteCommandEnvelope
 import org.fossify.messages.remote.RemoteCommandProcessor
 import org.fossify.messages.remote.StreamReconnectBackoff
@@ -342,7 +343,9 @@ class MqttRemoteClient(
     private val username: String,
     private val password: String,
     private val qos: Int = 1,
+    isOffline: () -> Boolean = { false },
 ) {
+    private val networkWakeup = ReconnectWakeup(isOffline)
     private val running = AtomicBoolean(false)
     private val packetSeq = AtomicInteger(10)
     private val backoff = StreamReconnectBackoff()
@@ -372,6 +375,7 @@ class MqttRemoteClient(
         sessionReady = false
         runCatching { connectingSocket?.close() }
         runCatching { activeSocket?.close() }
+        networkWakeup.signal()
         workerThread?.interrupt()
     }
 
@@ -380,6 +384,7 @@ class MqttRemoteClient(
         sessionReady = false
         runCatching { connectingSocket?.close() }
         runCatching { activeSocket?.close() }
+        networkWakeup.signal()
     }
 
     @Volatile private var lastRejectionReplyAt: Long = 0L
@@ -488,6 +493,8 @@ class MqttRemoteClient(
                         }
                     }
 
+                    // A stop or route handover during the handshake isn't a successful subscription.
+                    if (!subAcked || !running.get() || sock.isClosed) return@use
                     repo.updateConnectionState(sourceInstanceId, RemoteSourceConnectionState.READY)
                     backoff.onConnected()
 
@@ -546,7 +553,7 @@ class MqttRemoteClient(
             }
             if (!running.get()) break
             try {
-                Thread.sleep(backoff.nextDelayMillis())
+                networkWakeup.await(backoff.nextDelayMillis())
             } catch (_: InterruptedException) {
                 break
             }

@@ -1186,7 +1186,7 @@ private fun ForwardingRecordDetailDialog(
                 shape = RoundedCornerShape(10.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = BrandGreen)
             ) {
-                Text("关闭", color = Color.White)
+                Text("关闭", color = MaterialTheme.colorScheme.onPrimary)
             }
         },
         dismissButton = if (onRetryRequest != null) {

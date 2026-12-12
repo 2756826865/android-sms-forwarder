@@ -7,7 +7,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
-import org.fossify.messages.extensions.config
+import androidx.compose.ui.graphics.lerp
 
 // 经典品牌极简绿调 (MIUI / 微信绿体系)
 val ClassicGreen = Color(0xFF159447)
@@ -114,8 +114,18 @@ fun GatewayTheme(
             loadAppearanceFromPrefs(context)
         )
     }
-    val settings = state.value
+    val saved = state.value
+    val settings = if (saved.dynamic && Build.VERSION.SDK_INT < 31) saved.copy(dynamic = false) else saved
     val dark = when (settings.mode) { 1 -> false; 2 -> true; else -> darkTheme }
+    val activity = androidx.activity.compose.LocalActivity.current
+    androidx.compose.runtime.SideEffect {
+        activity?.window?.let { window ->
+            androidx.core.view.WindowInsetsControllerCompat(window, window.decorView).apply {
+                isAppearanceLightStatusBars = !dark
+                isAppearanceLightNavigationBars = !dark
+            }
+        }
+    }
     // Keep the saved Monet configuration, but do not apply it while its switch is off.
     val fallbackAccent = when (settings.accent) {
         1 -> Color(0xFF0F8A5F)
@@ -124,22 +134,39 @@ fun GatewayTheme(
         else -> Color(DEFAULT_AESTHETIC_KEY_COLOR)
     }
     val accent = if (settings.keyColor != 0) Color(settings.keyColor) else fallbackAccent
-    val base = if (settings.dynamic && Build.VERSION.SDK_INT >= 31) {
+    val neutralPage = when {
+        dark && settings.amoled -> Color.Black
+        dark -> Color(0xFF0F1216)
+        settings.coui -> Color(0xFFF0F1F3)
+        else -> Color(0xFFF4F6FA)
+    }
+    val neutralCard = when {
+        !dark -> Color.White
+        settings.amoled -> Color(0xFF12151A)
+        else -> Color(0xFF181C22)
+    }
+    val colorScheme = if (settings.dynamic && Build.VERSION.SDK_INT >= 31) {
+        // Keep all paired system roles; never mix a previous manual seed into Monet containers.
         if (dark) androidx.compose.material3.dynamicDarkColorScheme(context) else androidx.compose.material3.dynamicLightColorScheme(context)
     } else {
-        val activePrimary = if (dark) androidx.compose.ui.graphics.lerp(accent, Color.White, 0.36f) else accent
-        val activeContainer = androidx.compose.ui.graphics.lerp(accent, if (dark) Color(0xFF0F1216) else Color.White, if (dark) 0.78f else 0.88f)
-        val onActiveContainer = if (dark) androidx.compose.ui.graphics.lerp(accent, Color.White, 0.72f) else accent
+        val activePrimary = androidx.compose.runtime.remember(accent, dark, neutralPage, neutralCard) {
+            val seed = if (dark) lerp(accent, Color.White, 0.36f) else accent
+            readableAccent(seed, if (dark) neutralCard else neutralPage)
+        }
+        val activeContainer = lerp(accent, if (dark) Color(0xFF0F1216) else Color.White, if (dark) 0.78f else 0.88f)
+        val onActiveContainer = readableAccent(activePrimary, activeContainer)
+        val onPrimary = contrastForeground(activePrimary)
         (if (dark) DarkColorScheme else LightColorScheme).copy(
             primary = activePrimary,
+            onPrimary = onPrimary,
             primaryContainer = activeContainer,
             onPrimaryContainer = onActiveContainer,
             secondary = activePrimary,
+            onSecondary = onPrimary,
             secondaryContainer = activeContainer,
             onSecondaryContainer = onActiveContainer,
         )
     }
-    val colorScheme = if (dark && settings.amoled) base.copy(background = Color.Black, surface = Color(0xFF0D0F12)) else base
 
     androidx.compose.runtime.CompositionLocalProvider(
         LocalAppearance provides settings,
@@ -163,7 +190,7 @@ fun GatewayTheme(
         top.yukonga.miuix.kmp.theme.MiuixTheme(
             controller = top.yukonga.miuix.kmp.theme.ThemeController(
                 if (dark) top.yukonga.miuix.kmp.theme.ColorSchemeMode.MonetDark else top.yukonga.miuix.kmp.theme.ColorSchemeMode.MonetLight,
-                keyColor = if (settings.dynamic && settings.keyColor == 0) colorScheme.primary else accent,
+                keyColor = if (settings.dynamic) colorScheme.primary else accent,
                 isDark = dark,
                 paletteStyle = runCatching { top.yukonga.miuix.kmp.theme.ThemePaletteStyle.valueOf(settings.palette) }
                     .getOrDefault(top.yukonga.miuix.kmp.theme.ThemePaletteStyle.TonalSpot),
@@ -172,31 +199,9 @@ fun GatewayTheme(
             )
         ) {
             val generated = top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme
-            val neutralPage = if (dark) {
-                if (settings.amoled) Color.Black else Color(0xFF0F1216)
-            } else {
-                if (settings.coui) Color(0xFFF0F1F3) else Color(0xFFF4F6FA)
-            }
-            val neutralCard = if (dark) {
-                if (settings.amoled) Color(0xFF12151A) else Color(0xFF181C22)
-            } else {
-                Color.White
-            }
             val neutralText = if (dark) Color(0xFFECF0F5) else Color(0xFF181C23)
-            val resolvedPrimary = if (settings.dynamic && Build.VERSION.SDK_INT >= 31) {
-                colorScheme.primary
-            } else if (dark) {
-                androidx.compose.ui.graphics.lerp(accent, Color.White, 0.36f)
-            } else {
-                accent
-            }
-            val resolvedContainer = androidx.compose.ui.graphics.lerp(
-                accent,
-                if (dark) Color(0xFF0F1216) else Color.White,
-                if (dark) 0.78f else 0.88f
-            )
             val miuix = generated.copy(
-                primary = resolvedPrimary,
+                primary = colorScheme.primary,
                 surface = neutralPage,
                 background = neutralPage,
                 surfaceContainer = neutralCard,
@@ -207,10 +212,6 @@ fun GatewayTheme(
             )
             top.yukonga.miuix.kmp.theme.MiuixTheme(colors = miuix) {
             MaterialTheme(typography = gatewayTypography(settings), colorScheme = colorScheme.copy(
-                primary = resolvedPrimary,
-                primaryContainer = resolvedContainer,
-                secondary = resolvedPrimary,
-                secondaryContainer = resolvedContainer,
                 background = neutralPage,
                 surface = neutralCard,
                 surfaceBright = neutralCard,

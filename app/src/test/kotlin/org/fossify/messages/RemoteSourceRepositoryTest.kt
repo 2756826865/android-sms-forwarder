@@ -77,7 +77,10 @@ class RemoteSourceRepositoryTest {
         CredentialHealth.clearAll()
     }
 
-    private fun createFakeSharedPrefs(initialPrefs: Map<String, Any> = emptyMap()): SharedPreferences {
+    private fun createFakeSharedPrefs(
+        initialPrefs: Map<String, Any> = emptyMap(),
+        onStringWrite: (String) -> Unit = {},
+    ): SharedPreferences {
         val prefsMap = HashMap<String, Any>(initialPrefs)
 
         val editorProxy = Proxy.newProxyInstance(
@@ -87,6 +90,7 @@ class RemoteSourceRepositoryTest {
             when (method.name) {
                 "putString" -> {
                     val k = args[0] as String
+                    onStringWrite(k)
                     val v = args[1] as? String
                     if (v != null) prefsMap[k] = v else prefsMap.remove(k)
                     proxy
@@ -123,6 +127,86 @@ class RemoteSourceRepositoryTest {
                 else -> null
             }
         } as SharedPreferences
+    }
+
+    @Test
+    fun idlePollsCoalesceTimestampsWithoutWritingOrReencryptingSources() {
+        var now = 1_700_000_000_000L
+        var writes = 0
+        val prefs = createFakeSharedPrefs { if (it == "remote_sources") writes++ }
+        val cipher = object : CredentialCipher by PlaintextCipher {
+            var calls = 0
+            override fun encrypt(value: String): String {
+                calls++
+                return value.reversed()
+            }
+            override fun decrypt(value: String) = value.reversed()
+        }
+        val repo = RemoteSourceRepository(customPrefs = prefs, cipher = cipher, connectionClock = { now })
+        val source = RemoteSourceInstance(
+            id = "poll", name = "TG", type = RemoteSourceType.TELEGRAM,
+            configJson = JSONObject().put("botToken", "fake-token").toString()
+        )
+        repo.saveSource(source)
+        assertTrue(repo.updateConnectionState(source.id, RemoteSourceConnectionState.READY))
+        val firstReady = now
+        val stored = prefs.getString("remote_sources", "").orEmpty()
+        assertFalse(stored.contains("fake-token"))
+        assertEquals(2, writes)
+
+        // One hour of empty 25 s long polls. Even the quarter-hour checkpoints
+        // update only the in-memory timestamp, not the configuration or log.
+        repeat(144) { index ->
+            now += 25_000L
+            assertFalse(repo.updateConnectionState(source.id, RemoteSourceConnectionState.READY))
+            val checkpoints = (index + 1) / 36
+            assertEquals(firstReady + checkpoints * 900_000L, repo.getSourceById(source.id)!!.lastConnectedAt)
+        }
+        assertFalse(repo.updateConnectionState("removed", RemoteSourceConnectionState.READY))
+        assertEquals(2, writes)
+        assertEquals(stored, prefs.getString("remote_sources", null))
+        assertEquals(1, cipher.calls)
+
+        assertTrue(repo.updateConnectionState(source.id, RemoteSourceConnectionState.ERROR, 503, "offline"))
+        repeat(60) { assertFalse(repo.updateConnectionState(source.id, RemoteSourceConnectionState.ERROR, 503, "offline")) }
+        assertTrue(repo.updateConnectionState(source.id, RemoteSourceConnectionState.ERROR, 401, "offline"))
+        assertTrue(repo.updateConnectionState(source.id, RemoteSourceConnectionState.ERROR, 401, "expired"))
+        assertEquals(5, writes)
+        assertEquals(1, cipher.calls)
+
+        val restored = RemoteSourceRepository(customPrefs = prefs, cipher = cipher).getSourceById(source.id)!!
+        assertEquals("fake-token", restored.optString("botToken"))
+        assertEquals(now, restored.lastConnectedAt)
+        assertEquals(401, restored.lastErrorCode)
+        assertEquals("expired", restored.lastErrorMessage)
+    }
+
+    @Test
+    fun reloadAndCredentialChangesInvalidateRuntimeSnapshotWithoutDeferringRateLimits() {
+        val prefs = createFakeSharedPrefs()
+        val repo = RemoteSourceRepository(customPrefs = prefs, cipher = PlaintextCipher)
+        val source = RemoteSourceInstance(
+            id = "imap", name = "Email", type = RemoteSourceType.EMAIL, hourlyLimit = 1,
+            configJson = JSONObject().put("host", "localhost").put("user", "test").put("pass", "one").toString()
+        )
+        repo.saveSource(source)
+        val saved = prefs.getString("remote_sources", null)
+        repo.saveSource(source.copyWithConfig { put("pass", "two") })
+        assertTrue(repo.updateConnectionState(source.id, RemoteSourceConnectionState.AUTHENTICATED))
+        assertTrue(prefs.getString("remote_sources", "").orEmpty().contains("ENC:two"))
+
+        // Simulate the restore guard putting a previous configuration back.
+        prefs.edit().putString("remote_sources", saved).apply()
+        repo.reloadConfigurationAfterRestore()
+        assertTrue(repo.updateConnectionState(source.id, RemoteSourceConnectionState.READY))
+        assertFalse(repo.updateConnectionState(source.id, RemoteSourceConnectionState.READY))
+        assertTrue(repo.tryRecordMessageReceived(source.id))
+        assertFalse(repo.tryRecordMessageReceived(source.id))
+
+        val restored = RemoteSourceRepository(customPrefs = prefs, cipher = PlaintextCipher)
+        assertTrue(restored.isRateLimited(source.id))
+        assertEquals("one", restored.getSourceById(source.id)!!.optString("pass"))
+        assertTrue(restored.getSourceById(source.id)!!.lastMessageAt > 0)
     }
 
     @Test

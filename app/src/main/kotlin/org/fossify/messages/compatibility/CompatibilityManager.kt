@@ -4,6 +4,8 @@ import android.os.Build
 import org.fossify.messages.compatibility.model.DeviceBrand
 import org.fossify.messages.compatibility.model.DeviceCapability
 import org.fossify.messages.compatibility.model.DeviceProfile
+import org.fossify.messages.compatibility.model.identifyDeviceBrand
+import org.fossify.messages.compatibility.model.romFamily
 
 /**
  * 统一 OEM 兼容层门面
@@ -49,32 +51,17 @@ object CompatibilityManager {
 
     private fun detectDeviceProfile(): DeviceProfile {
         val manufacturer = Build.MANUFACTURER.lowercase()
-        val brandStr = Build.BRAND.lowercase()
+        val brandStr = Build.BRAND
         val model = Build.MODEL
 
-        val brand = when {
-            manufacturer.contains("huawei") || brandStr.contains("huawei") -> DeviceBrand.HUAWEI
-            manufacturer.contains("honor") || brandStr.contains("honor") || model.equals("MAG-AN00", ignoreCase = true) -> DeviceBrand.HONOR
-            manufacturer.contains("xiaomi") || brandStr.contains("xiaomi") -> DeviceBrand.XIAOMI
-            brandStr.contains("redmi") -> DeviceBrand.REDMI
-            brandStr.contains("poco") -> DeviceBrand.POCO
-            manufacturer.contains("oppo") || brandStr.contains("oppo") -> DeviceBrand.OPPO
-            manufacturer.contains("oneplus") || brandStr.contains("oneplus") -> DeviceBrand.ONEPLUS
-            manufacturer.contains("realme") || brandStr.contains("realme") -> DeviceBrand.REALME
-            brandStr.contains("iqoo") || model.lowercase().contains("iqoo") -> DeviceBrand.IQOO
-            manufacturer.contains("vivo") || brandStr.contains("vivo") -> DeviceBrand.VIVO
-            manufacturer.contains("samsung") || brandStr.contains("samsung") -> DeviceBrand.SAMSUNG
-            manufacturer.contains("google") || brandStr.contains("google") || brandStr.contains("pixel") -> DeviceBrand.PIXEL
-            else -> DeviceBrand.AOSP
-        }
-
+        val brand = identifyDeviceBrand(manufacturer, brandStr, model)
         val capabilities = detectCapabilities(brand, manufacturer, model, Build.VERSION.SDK_INT)
         return DeviceProfile(
             brand = brand,
             manufacturer = Build.MANUFACTURER,
             model = model,
             apiLevel = Build.VERSION.SDK_INT,
-            romName = detectRomName(brand),
+            romName = brand.romFamily(),
             romVersion = "", // Android release is not a vendor ROM version
             capabilities = capabilities
         )
@@ -122,16 +109,5 @@ object CompatibilityManager {
         caps.add(DeviceCapability.SUPPORTS_DIRECT_SIM_ROUTING)
 
         return caps
-    }
-
-    private fun detectRomName(brand: DeviceBrand): String = when (brand) {
-        DeviceBrand.XIAOMI, DeviceBrand.REDMI, DeviceBrand.POCO -> "HyperOS/MIUI"
-        DeviceBrand.HUAWEI -> "HarmonyOS/EMUI"
-        DeviceBrand.HONOR -> "MagicOS"
-        DeviceBrand.OPPO, DeviceBrand.ONEPLUS, DeviceBrand.REALME -> "ColorOS"
-        DeviceBrand.VIVO, DeviceBrand.IQOO -> "OriginOS/FuntouchOS"
-        DeviceBrand.SAMSUNG -> "OneUI"
-        DeviceBrand.PIXEL, DeviceBrand.AOSP -> "AOSP"
-        else -> "Android"
     }
 }
