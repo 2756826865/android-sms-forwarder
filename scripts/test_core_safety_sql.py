@@ -74,3 +74,45 @@ class CoreSafetyTests(unittest.TestCase):
         self.assertEqual(self.db.execute(sql,args).fetchone()[0],1)
         plan = " ".join(row[-1] for row in self.db.execute("EXPLAIN QUERY PLAN " + sql,args))
         self.assertNotIn("SCAN ingress_forwarding_proof", plan)
+
+    def test_queued_veto_does_not_capture_reused_provider_id(self):
+        self.db.executescript("""
+            CREATE TABLE ingress(work_id TEXT PRIMARY KEY);
+            CREATE TABLE ingress_forwarding_proof(work_id TEXT PRIMARY KEY);
+            INSERT INTO ingress VALUES('sms-42'),('sms-42-new');
+            INSERT INTO ingress_forwarding_proof VALUES('sms-veto:sms-42');
+        """)
+        text = (SRC / "messaging/SmsForwardingProof.kt").read_text().split("fun hasQueuedVeto", 1)[1]
+        veto_sql = text.split('"SELECT work_id FROM', 1)[1].split('"', 1)[0]
+        alias_sql = text.split('"SELECT 1 FROM', 1)[1].split('"', 1)[0]
+
+        def has_veto(owners):
+            slots = ",".join("?" for _ in owners)
+            veto = self.db.execute("SELECT work_id FROM" + veto_sql.replace("$slots", slots),
+                                   ["sms-veto:" + key for key in owners]).fetchone()
+            if not veto:
+                return False
+            length = len(veto[0].removeprefix("sms-veto:"))
+            return not self.db.execute("SELECT 1 FROM" + alias_sql.replace("$slots", slots),
+                                       owners + [str(length)]).fetchone()
+
+        self.assertTrue(has_veto(["sms-42", "sms-42-step", "sms-42-step-0"]))
+        self.assertFalse(has_veto(["sms-420", "sms-420-step"]))
+        self.assertFalse(has_veto(["sms-42", "sms-42-new", "sms-42-new-step"]))
+        self.db.execute("INSERT INTO ingress_forwarding_proof VALUES('sms-veto:sms-42-new')")
+        self.assertTrue(has_veto(["sms-42", "sms-42-new", "sms-42-new-step"]))
+
+    def test_batch_completion_uses_index_and_correct_receipt_time(self):
+        self.db.executescript("""
+            CREATE TABLE history(record_id TEXT PRIMARY KEY, sms_phase TEXT, is_test INTEGER,
+                                 received_at INTEGER, status TEXT);
+            CREATE INDEX history_received ON history(is_test, received_at, status);
+            INSERT INTO history VALUES('a','',0,100,'success'),('b','sent',0,100,'success'),
+                ('c','',0,100,'queued'),('d','',1,100,'success'),('e','',0,101,'success');
+        """)
+        text = (SRC / "forwarding/SmsReadBatch.kt").read_text().split("val successes = db.rawQuery(", 1)[1]
+        sql = text.split('"', 2)[1]
+        args = ("100", "success")
+        self.assertEqual(sorted(self.db.execute(sql, args)), [("a", ""), ("b", "sent")])
+        plan = " ".join(row[-1] for row in self.db.execute("EXPLAIN QUERY PLAN " + sql, args))
+        self.assertIn("history_received", plan)

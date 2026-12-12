@@ -93,14 +93,17 @@ class SmsReadBatch private constructor(
             val targets = SmsReadTargets()
             repeat(groups.length()) { targets.clauses += groups.getJSONArray(it).strings() }
             targets.direct.addAll(plan.getJSONArray("direct").strings())
-            val done = targets.complete { record, direct ->
-                db.rawQuery(
-                    "SELECT status,sms_phase FROM history WHERE record_id=? AND is_test=0 AND received_at=?",
-                    arrayOf(record, date.toString()),
-                ).use {
-                    it.moveToFirst() && it.getString(0) == ForwardingHistoryStore.STATUS_SUCCESS &&
-                        (!direct || it.getString(1) == "sent")
+            // One indexed read per group completion check, not one cursor per sibling.
+            val successes = db.rawQuery(
+                "SELECT record_id,sms_phase FROM history WHERE is_test=0 AND received_at=? AND status=?",
+                arrayOf(date.toString(), ForwardingHistoryStore.STATUS_SUCCESS),
+            ).use { cursor ->
+                buildMap<String, Boolean> {
+                    while (cursor.moveToNext()) put(cursor.getString(0), cursor.getString(1) == "sent")
                 }
+            }
+            val done = targets.complete { record, direct ->
+                if (direct) successes[record] == true else record in successes
             }
             if (!done) return
             // At most one worker (or late carrier callback) can consume this exact plan.

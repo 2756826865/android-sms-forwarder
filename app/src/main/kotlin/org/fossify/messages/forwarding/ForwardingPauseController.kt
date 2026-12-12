@@ -56,6 +56,12 @@ object ForwardingPauseController {
         return isPaused(prefs, now) || windows(prefs).contains(receivedAt)
     }
 
+    @Synchronized
+    internal fun queuedAction(context: Context, receivedAt: Long): SmsDispatchGate.Action {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return SmsDispatchGate.decide(windows(prefs), receivedAt, isPaused(prefs))
+    }
+
     private fun windows(prefs: SharedPreferences): PauseWindows {
         val encoded = prefs.getString(KEY_WINDOWS, null)
         return PauseWindows(encoded).also { history ->

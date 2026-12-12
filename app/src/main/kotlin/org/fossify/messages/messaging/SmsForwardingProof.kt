@@ -3,6 +3,8 @@ package org.fossify.messages.messaging
 import android.content.Context
 import org.fossify.messages.forwarding.ForwardingHistoryRecord
 import org.fossify.messages.forwarding.ForwardingHistoryStore
+import org.fossify.messages.forwarding.ForwardingPauseController
+import org.fossify.messages.forwarding.SmsDispatchGate
 
 /**
  * Content-free durable evidence of an accepted WorkManager request, an actually started
@@ -19,9 +21,16 @@ internal class SmsForwardingProof(context: Context) {
      */
     fun vetoed(owner: String, receivedAt: Long, filtered: Boolean = false): Boolean {
         val key = "sms-veto:$owner"
-        if (!filtered && !org.fossify.messages.forwarding.ForwardingPauseController.blocksReceipt(app, receivedAt)) {
-            return db.rawQuery("SELECT 1 FROM ingress_forwarding_proof WHERE work_id=?", arrayOf(key))
-                .use { it.moveToFirst() }
+        if (!filtered) {
+            when (ForwardingPauseController.queuedAction(app, receivedAt)) {
+                SmsDispatchGate.Action.PROCEED ->
+                    return db.rawQuery("SELECT 1 FROM ingress_forwarding_proof WHERE work_id=?", arrayOf(key))
+                        .use { it.moveToFirst() }
+                // A recovery scan during a pause must not turn older accepted work into a
+                // permanent skip. Its original worker will wait without claiming a send.
+                SmsDispatchGate.Action.WAIT -> if (hasAny(owner)) return true
+                SmsDispatchGate.Action.SKIP -> Unit
+            }
         }
         val database = db
         database.beginTransaction()
@@ -33,6 +42,21 @@ internal class SmsForwardingProof(context: Context) {
             database.endTransaction()
         }
         return true
+    }
+
+    /** Check only indexed owner keys, never scan all historical receipts for every worker. */
+    fun hasQueuedVeto(workId: String): Boolean {
+        val owners = SmsDispatchGate.ownerCandidates(workId)
+        val slots = owners.joinToString(",") { "?" }
+        val veto = db.rawQuery(
+            "SELECT work_id FROM ingress_forwarding_proof WHERE work_id IN ($slots) ORDER BY length(work_id) DESC LIMIT 1",
+            owners.map { "sms-veto:$it" }.toTypedArray(),
+        ).use { if (it.moveToFirst()) it.getString(0).removePrefix("sms-veto:") else null } ?: return false
+        // A longer, separately registered ingress identity supersedes an older provider ID.
+        return !db.rawQuery(
+            "SELECT 1 FROM ingress WHERE work_id IN ($slots) AND length(work_id)>CAST(? AS INTEGER) LIMIT 1",
+            (owners + veto.length.toString()).toTypedArray(),
+        ).use { it.moveToFirst() }
     }
 
     /** Consume a verified notification once, even across scan pages or restarts. */

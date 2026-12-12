@@ -70,6 +70,32 @@ class MultiChannelForwardWorker(
         val store = ForwardingHistoryStore(applicationContext)
         val historyId = inputData.getString(KEY_HISTORY_RECORD_ID).orEmpty()
         val record = store.record(historyId)
+        val automaticSms = SmsDispatchGate.automaticWork(
+            record?.workId ?: historyId.substringBefore("::"),
+            inputData.getString(KEY_SMS_DIRECT_SOURCE).orEmpty(),
+            manual = inputData.getBoolean("manual_retry", false),
+            test = inputData.getBoolean(KEY_IS_TEST, false) || record?.isTest == true,
+        )
+        if (automaticSms != null) {
+            // Check before claiming a submission, starting a group, or counting a delivery attempt.
+            // WorkManager backs off exponentially on WAIT; never spin or enqueue a second copy.
+            val gate = ForwardingPauseController.queuedAction(
+                applicationContext, inputData.getLong(KEY_RECEIVED_AT, record?.receivedAt ?: 0L),
+            )
+            if (gate == SmsDispatchGate.Action.WAIT) return Result.retry()
+            val vetoed = gate == SmsDispatchGate.Action.SKIP || try {
+                org.fossify.messages.messaging.SmsForwardingProof(applicationContext).hasQueuedVeto(automaticSms)
+            } catch (_: android.database.sqlite.SQLiteException) {
+                return Result.retry() // Missing evidence is not permission to send.
+            }
+            if (vetoed) {
+                if (record != null && record.status in setOf(ForwardingHistoryStore.STATUS_QUEUED,
+                        ForwardingHistoryStore.STATUS_RETRY, ForwardingHistoryStore.STATUS_WAITING_NETWORK)) {
+                    store.markSkipped(historyId, "接收时已暂停或过滤，已取消自动外发")
+                }
+                return Result.success()
+            }
+        }
         val cooldown = applicationContext.getSharedPreferences("forwarding_cooldowns", Context.MODE_PRIVATE)
         val scopeKey = inputData.getString(KEY_INSTANCE_ID)?.takeIf { it.isNotBlank() }?.let { "instance:$it" }
             ?: inputData.getString(KEY_TARGET_CHANNEL)?.takeIf { it in ForwardingChannels.networkChannels }

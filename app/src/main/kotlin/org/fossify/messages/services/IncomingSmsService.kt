@@ -444,7 +444,7 @@ open class IncomingSmsService : Service() {
         // 命中过滤的短信不消费远程指令：过滤语义 = "用户不想让这条短信产生任何副作用"，
         // 这与改动前的行为一致（此前 filtered 直接 return，根本走不到这里）。
         ShadowRepository.recordStep(this, operationId, "REMOTE_COMMAND_OBSERVED", "STARTED")
-        val remoteCommandConsumed = if (filteredOut) {
+        val remoteCommandConsumed = if (filteredOut || vetoed) {
             false
         } else {
             RemoteSmsCommandProcessor.tryConsume(
@@ -607,8 +607,8 @@ open class IncomingSmsService : Service() {
 
         eventKey?.let { SmsIngressJournal(this).phase(it, "forwarding_decision_registered") }
 
-        // Automatic SMS reply engine evaluation
-        if (!filteredOut && !remoteCommandConsumed) {
+        // A stale broadcast must not revive side effects for a previously vetoed receipt.
+        if (!filteredOut && !vetoed && !remoteCommandConsumed) {
             runCatching {
                 val autoReplyResult = AutoReplyProcessor.processIncoming(
                     context = this,
@@ -1187,6 +1187,7 @@ open class IncomingSmsService : Service() {
                     .getInstance(context)
                     .getEnabledInstances()
             }.onFailure { error ->
+                readBatch?.targets?.reject()
                 Log.e(TAG, "forwarding: channel instances unavailable", error)
             }.getOrDefault(emptyList())
 

@@ -33,6 +33,25 @@ class SmsPrivacyReceiptTest {
         assertFalse(reopened.vetoed("sms-" + UUID.randomUUID(), now))
     }
 
+    @Test fun scanWhilePausedPreservesAlreadyAdmittedEarlierWork() {
+        val context = ForwardingTestContext.context
+        val prefs = context.getSharedPreferences("multi_forward_config", Context.MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+        val owner = "sms-" + UUID.randomUUID()
+        val proof = SmsForwardingProof(context)
+        proof.record("$owner-target")
+        ForwardingPauseController.pauseFor(prefs, durationMs = 60_000, nowMs = now)
+        try {
+            assertTrue(proof.vetoed(owner, now - 5000))
+            assertFalse(proof.hasQueuedVeto("$owner-target"))
+        } finally {
+            ForwardingPauseController.resumeNow(prefs)
+        }
+        assertFalse(proof.vetoed(owner, now - 5000))
+        assertTrue(proof.vetoed(owner, now - 5000, filtered = true))
+        assertTrue(proof.hasQueuedVeto("$owner-target"))
+    }
+
     @Test fun fastFirstWorkerCannotMarkReadAndFinalWorkerConsumesOnlyOnce() {
         var attempts = 0
         val context = object : ContextWrapper(ForwardingTestContext.context) {

@@ -49,3 +49,32 @@ internal class PauseWindows(encoded: String?) {
 
     fun encode(): String = "$floor|" + ranges.joinToString(",") { (start, end) -> "$start:$end" }
 }
+
+/** Never claim a delivery attempt while waiting for a user pause to expire. */
+internal object SmsDispatchGate {
+    enum class Action { PROCEED, WAIT, SKIP }
+
+    fun automaticWork(work: String, billingSource: String, manual: Boolean, test: Boolean): String? {
+        if (test || manual || work.startsWith("manual-retry-")) return null
+        if (work.startsWith("sms-")) return work
+        // A one-hop backup has its own fallback-* work ID, but preserves the original source.
+        return billingSource.takeIf { it.startsWith("worker:sms-") }
+            ?.removePrefix("worker:")?.substringBefore(':')
+    }
+
+    fun decide(window: PauseWindows, receivedAt: Long, pausedNow: Boolean): Action = when {
+        window.contains(receivedAt) -> Action.SKIP
+        pausedNow -> Action.WAIT
+        else -> Action.PROCEED
+    }
+
+    // A provider key may include a second discriminator when a numeric ID is reused.
+    // Never strip action/instance suffixes by startsWith("sms-1"), which also matches sms-10.
+    fun ownerCandidates(work: String): List<String> = buildList {
+        for (index in 5 until work.length) {
+            if (work[index] == '-') add(work.substring(0, index))
+            if (size == 8) break // all ingress owner formats fit before the route members
+        }
+        add(work)
+    }
+}
