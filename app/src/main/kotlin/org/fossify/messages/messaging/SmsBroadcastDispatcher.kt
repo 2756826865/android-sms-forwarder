@@ -140,7 +140,7 @@ internal object SmsBroadcastDispatcher {
                     try {
                         val staged = SmsIngressJournal(app).stage(copy)
                         if (spoolSaved) SmsIngressSpool(app).remove(copy)
-                        runCatching { SmsKeepAliveService.ensureStarted(app) }
+                        runCatching { SmsKeepAliveService.onSmsReceived(app) }
                         if (!IncomingSmsService.enqueue(app, staged)) {
                             try {
                                 fallbackExecutor.execute {
@@ -152,9 +152,7 @@ internal object SmsBroadcastDispatcher {
                         }
                     } catch (error: Exception) {
                         Log.w("SmsIngress", "durable intake processing deferred", error)
-                    } finally {
-                        runCatching { SmsRecoveryWorker.enqueueNow(app) }
-                    }
+                    } // The admission finally below schedules recovery even on rejection.
                 },
             )
             if (!accepted) Log.w("SmsIngress", "processing queue saturated; durable intake retained")

@@ -1,5 +1,8 @@
 package org.fossify.messages.helpers
 
+import org.fossify.messages.ui.compose.theme.isUsable
+import org.fossify.messages.ui.compose.theme.restoreAppearanceAssets
+
 import android.content.Context
 import org.fossify.messages.BuildConfig
 import org.fossify.messages.autoreply.AutoReplyConfig
@@ -388,9 +391,13 @@ object ConfigBackupHelper {
         resetCredentialHealthBeforeWrite()
         importedKeepNumberRules?.let { check(org.fossify.messages.messaging.KeepNumberScheduler.restoreRulesFromBackup(context, it)) }
         featureSettings?.forEach { (name, values) ->
+            val preferences = context.getSharedPreferences(name, Context.MODE_PRIVATE)
+            val restored = if (name == "gateway_appearance") {
+                restoreAppearanceAssets(values, preferences.all) { it.isUsable(context) }
+            } else values
             BackupPreferences.write(
-                context.getSharedPreferences(name, Context.MODE_PRIVATE),
-                values,
+                preferences,
+                restored,
                 replace = name in BackupPreferences.replaceableStores
             )
         }

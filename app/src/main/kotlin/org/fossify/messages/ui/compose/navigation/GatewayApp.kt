@@ -27,6 +27,8 @@ import androidx.compose.material.icons.rounded.Rule
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -37,8 +39,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import org.fossify.messages.ui.compose.conversations.ConversationsScreen
 import org.fossify.messages.ui.compose.conversations.ConversationsViewModel
 import org.fossify.messages.ui.compose.dashboard.DashboardScreen
@@ -86,7 +92,6 @@ fun GatewayApp(
     onSwitchToClassic: () -> Unit = {}
 ) {
     IncomingVerificationPopup()
-    val dockBackdrop = if (android.os.Build.VERSION.SDK_INT >= 33) top.yukonga.miuix.kmp.blur.rememberLayerBackdrop() else null
     var selectedTab by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(GatewayTab.MESSAGES) }
     var settingsTarget by remember { mutableStateOf<String?>(null) }
     var settingsRequest by remember { mutableStateOf(0) }
@@ -102,7 +107,25 @@ fun GatewayApp(
 
     val isDockVisible = !isEditingRule && !isInlineEditorOpen &&
         !(selectedTab == GatewayTab.OPERATIONS && isSettingsNested)
-    val dynamicBottomPadding = if (isDockVisible) safeBottom + 86.dp else safeBottom + 16.dp
+    val window = LocalWindowInfo.current.containerDpSize
+    val useRail = isDockVisible && window.width >= 600.dp && window.height >= 320.dp &&
+        (window.width >= 840.dp || window.width > window.height)
+    val showBottomBar = isDockVisible && !useRail
+    val dynamicBottomPadding = if (showBottomBar) safeBottom + 86.dp else safeBottom + 16.dp
+    val appearance = org.fossify.messages.ui.compose.theme.LocalAppearance.current
+    val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val blurActive = appearance.blur && lifecycleState.isAtLeast(Lifecycle.State.STARTED)
+    val dockBackdrop = if (showBottomBar && appearance.floating && android.os.Build.VERSION.SDK_INT >= 33) {
+        top.yukonga.miuix.kmp.blur.rememberLayerBackdrop()
+    } else null
+    val tabs = remember { GatewayTab.entries.filterNot { it == GatewayTab.RULES } }
+    fun selectTab(tab: GatewayTab) {
+        selectedTab = tab
+        if (tab == GatewayTab.OPERATIONS) {
+            settingsTarget = null
+            settingsRequest = 0
+        }
+    }
 
     androidx.activity.compose.BackHandler(
         enabled = selectedTab != GatewayTab.MESSAGES &&
@@ -119,59 +142,69 @@ fun GatewayApp(
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.background)
         ) {
-            // 主体内容页面：全屏沉浸穿透滚动，子页面通过 LocalGatewayBottomPadding 动态预留避让空间
-            Box(
-                modifier = Modifier.fillMaxSize().then(if (dockBackdrop != null) Modifier.layerBackdrop(dockBackdrop) else Modifier)
-            ) {
-                when (selectedTab) {
-                    GatewayTab.MESSAGES -> ConversationsScreen(
-                        conversationsViewModel = conversationsViewModel,
-                        onRequestDefaultSms = onRequestDefaultSmsRole,
-                        onSwitchToClassic = onSwitchToClassic
-                    )
-                    GatewayTab.DASHBOARD -> DashboardScreen(
-                        viewModel = dashboardViewModel,
-                        onRequestDefaultSms = onRequestDefaultSmsRole,
-                        onNavigateToOperations = { settingsTarget = "保活设置"
-                                settingsRequest++
-                                selectedTab = GatewayTab.OPERATIONS },
-                        onSwitchToClassic = onSwitchToClassic
-                    )
-                    GatewayTab.CHANNELS -> ChannelHubScreen(
-                        onInlineEditorVisibilityChanged = { isInlineEditorOpen = it }
-                    )
-                    GatewayTab.RULES -> {
-                        if (isEditingRule) {
-                            org.fossify.messages.ui.compose.rules.RuleEditorScreen(
-                                ruleId = editingRuleId,
-                                onNavigateBack = { isEditingRule = false }
-                            )
-                        } else {
-                            org.fossify.messages.ui.compose.rules.RuleManagementScreen(
-                                // 规则已经是独立底部标签，不再显示容易挤压标题的“返回通道”。
-                                onNavigateBack = null,
-                                onNavigateToEditor = { id ->
-                                    editingRuleId = id
-                                    isEditingRule = true
-                                }
+            org.fossify.messages.ui.compose.theme.GatewayWallpaper()
+            Row(Modifier.fillMaxSize()) {
+                if (useRail) {
+                    NavigationRail {
+                        tabs.forEach { tab ->
+                            NavigationRailItem(
+                                selected = selectedTab == tab,
+                                onClick = { selectTab(tab) },
+                                icon = { androidx.compose.material3.Icon(tab.navigationIcon(), tab.title) },
                             )
                         }
                     }
-                    GatewayTab.OPERATIONS -> OperationsScreen(viewModel = diagnosticsViewModel, initialSection = settingsTarget,
-                        navigationRequest = settingsRequest, onNestedChanged = { isSettingsNested = it })
+                }
+                val content = Modifier.weight(1f).fillMaxSize()
+                Box(
+                    modifier = if (dockBackdrop != null && blurActive) content.layerBackdrop(dockBackdrop) else content
+                ) {
+                    when (selectedTab) {
+                        GatewayTab.MESSAGES -> ConversationsScreen(
+                            conversationsViewModel = conversationsViewModel,
+                            onRequestDefaultSms = onRequestDefaultSmsRole,
+                            onSwitchToClassic = onSwitchToClassic
+                        )
+                        GatewayTab.DASHBOARD -> DashboardScreen(
+                            viewModel = dashboardViewModel,
+                            onRequestDefaultSms = onRequestDefaultSmsRole,
+                            onNavigateToOperations = { settingsTarget = "保活设置"
+                                    settingsRequest++
+                                    selectedTab = GatewayTab.OPERATIONS },
+                            onSwitchToClassic = onSwitchToClassic
+                        )
+                        GatewayTab.CHANNELS -> ChannelHubScreen(
+                            onInlineEditorVisibilityChanged = { isInlineEditorOpen = it }
+                        )
+                        GatewayTab.RULES -> {
+                            if (isEditingRule) {
+                                org.fossify.messages.ui.compose.rules.RuleEditorScreen(
+                                    ruleId = editingRuleId,
+                                    onNavigateBack = { isEditingRule = false }
+                                )
+                            } else {
+                                org.fossify.messages.ui.compose.rules.RuleManagementScreen(
+                                    // 规则已经是独立底部标签，不再显示容易挤压标题的“返回通道”。
+                                    onNavigateBack = null,
+                                    onNavigateToEditor = { id ->
+                                        editingRuleId = id
+                                        isEditingRule = true
+                                    }
+                                )
+                            }
+                        }
+                        GatewayTab.OPERATIONS -> OperationsScreen(viewModel = diagnosticsViewModel, initialSection = settingsTarget,
+                            navigationRequest = settingsRequest, onNestedChanged = { isSettingsNested = it })
+                    }
                 }
             }
 
-            if (isDockVisible) {
-                val tabs = GatewayTab.values().filterNot { it == GatewayTab.RULES }
-                val appearance = org.fossify.messages.ui.compose.theme.LocalAppearance.current
+            if (showBottomBar) {
                 if (!appearance.floating) {
                     androidx.compose.material3.NavigationBar(Modifier.align(Alignment.BottomCenter)) {
                         tabs.forEach { tab ->
                             NavigationBarItem(selected = selectedTab == tab,
-                                onClick = { selectedTab = tab
-                                    if (tab == GatewayTab.OPERATIONS) { settingsTarget = null
-                                        settingsRequest = 0 } },
+                                onClick = { selectTab(tab) },
                                 icon = { androidx.compose.material3.Icon(tab.navigationIcon(), null) },
                                 label = { Text(tab.title) })
                         }
@@ -181,9 +214,7 @@ fun GatewayApp(
                         shape = CircleShape, color = MaterialTheme.colorScheme.surface, shadowElevation = 8.dp) {
                         Row(Modifier.fillMaxWidth().padding(4.dp)) {
                             tabs.forEach { tab ->
-                                Surface(onClick = { selectedTab = tab
-                                        if (tab == GatewayTab.OPERATIONS) { settingsTarget = null
-                                            settingsRequest = 0 } }, shape = CircleShape,
+                                Surface(onClick = { selectTab(tab) }, shape = CircleShape,
                                     color = if (selectedTab == tab) MaterialTheme.colorScheme.primary.copy(alpha = 0.15f) else Color.Transparent,
                                     modifier = Modifier.weight(1f).height(56.dp)) {
                                     Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
@@ -201,12 +232,10 @@ fun GatewayApp(
                         .fillMaxWidth()
                         .padding(start = 28.dp, end = 28.dp, bottom = safeBottom + 8.dp),
                     selectedIndex = tabs.indexOf(selectedTab).coerceAtLeast(0),
-                    onSelected = { selectedTab = tabs[it]
-                            if (selectedTab == GatewayTab.OPERATIONS) { settingsTarget = null
-                                settingsRequest = 0 } },
+                    onSelected = { selectTab(tabs[it]) },
                     backdrop = dockBackdrop,
                     tabsCount = tabs.size,
-                    isBlurEnabled = appearance.blur && android.os.Build.VERSION.SDK_INT >= 33
+                    isBlurEnabled = blurActive
                 ) { activate ->
                     tabs.forEachIndexed { index, tab ->
                         FloatingBottomBarItem(

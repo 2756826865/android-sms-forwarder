@@ -143,10 +143,10 @@ interface MessagesDao {
     @Query("SELECT * FROM messages WHERE id = :id AND is_mms = :isMms LIMIT 1")
     fun getMessageWithKey(id: Long, isMms: Boolean): Message?
 
-    @Query("SELECT body FROM messages WHERE type = 1 AND date BETWEEN :fromSeconds AND :toSeconds")
-    fun getInboxBodiesBetween(fromSeconds: Int, toSeconds: Int): List<String>
+    @Query("SELECT * FROM messages WHERE type = 1 AND is_mms = 0 AND date BETWEEN :fromSeconds AND :toSeconds")
+    fun getInboxSmsBetween(fromSeconds: Int, toSeconds: Int): List<Message>
 
-    @Query("SELECT * FROM messages WHERE id >= :syntheticBase AND date BETWEEN :fromSeconds AND :toSeconds")
+    @Query("SELECT * FROM messages WHERE type = 1 AND is_mms = 0 AND id >= :syntheticBase AND date BETWEEN :fromSeconds AND :toSeconds")
     fun getSyntheticMessagesBetween(syntheticBase: Long, fromSeconds: Int, toSeconds: Int): List<Message>
 
     @Query("UPDATE messages SET read = 1 WHERE id = :id")

@@ -13,6 +13,22 @@ internal class SmsForwardingProof(context: Context) {
     private val app = context.applicationContext
     private val db get() = SmsIngressDatabase.get(app).writableDatabase
 
+    /** Consume a verified notification once, even across scan pages or restarts. */
+    fun pairNotification(root: String, owner: String): Boolean {
+        val database = db
+        database.beginTransaction()
+        try {
+            val key = "sms-paired-$root"
+            if (hasAny(key)) return false
+            record(key)
+            record(owner)
+            database.setTransactionSuccessful()
+            return true
+        } finally {
+            database.endTransaction()
+        }
+    }
+
     fun record(workId: String) {
         require(workId.startsWith("sms-") && workId.length > 4)
         db.execSQL(

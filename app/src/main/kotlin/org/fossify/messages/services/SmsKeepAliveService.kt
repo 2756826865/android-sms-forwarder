@@ -15,14 +15,14 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.sample
+import kotlinx.coroutines.flow.conflate
 import org.fossify.messages.R
 import org.fossify.messages.activities.MainActivity
 import org.fossify.messages.remote.repository.RemoteSourceConnectionState
@@ -56,7 +56,6 @@ class SmsKeepAliveService : Service() {
 
     // Framework/OEM boundary: record failures without terminating SMS processing.
     @Suppress("TooGenericExceptionCaught")
-    @OptIn(FlowPreview::class)
     override fun onCreate() {
         super.onCreate()
         try {
@@ -64,7 +63,6 @@ class SmsKeepAliveService : Service() {
             promoteForeground(getString(R.string.background_service_starting))
             running = true
             record(this, "foreground", "")
-            retireLegacyServices(this)
             runCatching {
                 val filter = android.content.IntentFilter().apply {
                     addAction(Intent.ACTION_POWER_DISCONNECTED)
@@ -86,12 +84,14 @@ class SmsKeepAliveService : Service() {
                     .sourcesFlow
                     .map { snapshot(applicationContext, it) }
                     .distinctUntilChanged()
-                    .sample(NOTIFICATION_REFRESH_MS)
+                    .conflate()
                     .catch { error ->
                         record(applicationContext, "failed", error.javaClass.simpleName)
                         Log.w("SmsKeepAlive", "state observer failed", error)
                     }
                     .collect { _ ->
+                        // Coalesce bursts without running a periodic timer while idle.
+                        delay(NOTIFICATION_REFRESH_MS)
                         // Read current configuration on the main thread before acting: a queued
                         // repository emission must not stop a newly enabled service.
                         runCatching { reconcile(snapshot(applicationContext), latestStartId) }
@@ -131,6 +131,7 @@ class SmsKeepAliveService : Service() {
             .build()
 
     override fun onDestroy() {
+        readyForReceipts = false
         if (hardwareReceiverRegistered) {
             runCatching { unregisterReceiver(hardwareStateReceiver) }
             hardwareReceiverRegistered = false
@@ -172,7 +173,9 @@ class SmsKeepAliveService : Service() {
         }
         running = true
         startupFailed = false
+        BackgroundActivityStats.serviceStarted()
         latestStartId = startId
+        // A legacy component can request handoff after the unified service is already running.
         retireLegacyServices(this)
         return try {
             val state = snapshot(applicationContext)
@@ -188,6 +191,7 @@ class SmsKeepAliveService : Service() {
             }
             if (state.required) START_STICKY else START_NOT_STICKY
         } catch (error: Exception) {
+            readyForReceipts = false
             record(this, "failed", error.javaClass.simpleName)
             Log.w("SmsKeepAlive", "configuration reconciliation failed", error)
             // Retain the existing foreground owner; a later configuration update can retry.
@@ -197,6 +201,7 @@ class SmsKeepAliveService : Service() {
 
     private fun reconcile(state: BackgroundServiceSnapshot, startId: Int) {
         if (!state.required) {
+            readyForReceipts = false
             if (startId > 0) stopSelfResult(startId)
         } else {
             if (state.text != lastText) {
@@ -204,6 +209,7 @@ class SmsKeepAliveService : Service() {
                 getSystemService(NotificationManager::class.java)
                     .notify(NOTIFICATION_ID, buildNotification(state.text))
             }
+            readyForReceipts = startId > 0
         }
     }
 
@@ -310,6 +316,17 @@ class SmsKeepAliveService : Service() {
 
         val runtimeVersion = kotlinx.coroutines.flow.MutableStateFlow(0L)
         @Volatile private var running = false
+        @Volatile private var readyForReceipts = false
+
+        // Only the receipt path may skip a start. Settings and permission changes must
+        // always reach onStartCommand so that the foreground notification is refreshed.
+        internal fun onSmsReceived(context: Context) {
+            if (readyForReceipts) {
+                BackgroundActivityStats.receiptReusedService()
+                return
+            }
+            if (smsGuardEnabled(context) || snapshot(context).required) ensureStarted(context)
+        }
 
         fun isRunning(): Boolean = running
 

@@ -43,6 +43,15 @@ class NotificationForwardConfig(context: Context) {
         get() = prefs.getBoolean(KEY_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_ENABLED, value).apply()
 
+    // Local consent is intentionally excluded from portable backups.
+    var saveSystemSms: Boolean
+        get() = prefs.getBoolean("save_system_sms", false)
+        set(value) = prefs.edit().putBoolean("save_system_sms", value).apply()
+
+    var forwardSystemSms: Boolean
+        get() = prefs.getBoolean("forward_system_sms", false)
+        set(value) = prefs.edit().putBoolean("forward_system_sms", value).apply()
+
     var ignoreOngoing: Boolean
         get() = prefs.getBoolean(KEY_IGNORE_ONGOING, true)
         set(value) = prefs.edit().putBoolean(KEY_IGNORE_ONGOING, value).apply()

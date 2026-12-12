@@ -52,7 +52,7 @@ internal object BackupPreferences {
         "heartbeat_config" to setOf("heartbeat_enabled", "heartbeat_interval_hours", "heartbeat_custom_template", "heartbeat_channel_instance_ids"),
         "call_forward_config" to setOf("call_forward_enabled", "call_forward_notify_on_ringing", "call_forward_missed_only", "call_forward_answered", "call_forward_custom_template", "call_forward_channel_instance_ids"),
         "notification_forward_config" to setOf("notification_forward_enabled", "notification_forward_ignore_ongoing", "notification_forward_skip_system_sms_when_default", "notification_forward_migrated_sys_sms_v1", "notification_forward_channel_instance_ids", "notification_forward_target_packages", "notification_forward_custom_template", "notification_forward_app_routes_json"),
-        "gateway_appearance" to setOf("mode", "dynamic", "accent", "amoled", "blur", "key_color", "palette", "spec2025", "floating", "material", "aesthetic_v2_migrated"),
+        "gateway_appearance" to setOf("mode", "dynamic", "accent", "amoled", "blur", "key_color", "palette", "spec2025", "floating", "material", "dashboard_layout", "card_order", "coui", "show_badge", "wallpaper_opacity", "font", "aesthetic_v2_migrated"),
         "thread_layout" to setOf("composer_offset_dp"),
         "remote_control_receipt" to setOf("enabled", "include_delivered", "channels")
     )
@@ -81,6 +81,10 @@ internal object BackupPreferences {
                 when {
                     name == "gateway_appearance" -> when (key) {
                         "mode", "accent", "key_color" -> require(value is Int)
+                        "card_order" -> require(value is String && value.split(',').sorted() == listOf("HEALTH", "HISTORY", "METRICS"))
+                        "wallpaper_opacity" -> require(value is Int && value in 5..60)
+                        "font" -> require(value in setOf("system", "serif", "mono", "custom"))
+                        "dashboard_layout" -> require(value in setOf("AUTO", "GRID", "COMPACT"))
                         "palette" -> require(value is String && value.length <= 64)
                         else -> require(value is Boolean)
                     }

@@ -29,6 +29,7 @@ class WeComStreamClient(
     private val onCommand: (WeComRemoteCommand) -> Unit,
     private val onStatus: (String) -> Unit,
     private val onWhitelistRequest: (BotWhitelistRequest) -> Unit,
+    isOffline: () -> Boolean = { false },
 ) {
     data class PushResult(
         val isSuccess: Boolean,
@@ -48,7 +49,7 @@ class WeComStreamClient(
 
     private val reconnectBackoff = StreamReconnectBackoff()
     private val connectionGeneration = java.util.concurrent.atomic.AtomicLong()
-    private val networkWakeup = ReconnectWakeup()
+    private val networkWakeup = ReconnectWakeup(isOffline)
     private val running = AtomicBoolean(false)
     private val isAuthenticated = AtomicBoolean(false)
     private val isKickedOff = AtomicBoolean(false)

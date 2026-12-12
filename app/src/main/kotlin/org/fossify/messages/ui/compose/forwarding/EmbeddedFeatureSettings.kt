@@ -572,6 +572,8 @@ fun LowBatteryEmbeddedScreen() {
                 LowBatteryCheckWorker.sync(context.applicationContext)
                 if (checked) {
                     org.fossify.messages.services.SmsKeepAliveService.ensureStarted(context.applicationContext)
+                } else {
+                    org.fossify.messages.services.SmsKeepAliveService.stop(context.applicationContext)
                 }
             }
             SettingSwitch("SIM 卡掉卡 / 无服务告警", "在位 SIM 卡掉卡或持续无服务满 5 分钟告警（自动忽略空卡槽与飞行模式）", enableSimHealth) { checked ->
@@ -588,6 +590,8 @@ fun LowBatteryEmbeddedScreen() {
                         org.fossify.messages.helpers.HardwareAlertManager.resetKnownSimBaselineToCurrent(context.applicationContext)
                     }
                     org.fossify.messages.services.SmsKeepAliveService.ensureStarted(context.applicationContext)
+                } else {
+                    org.fossify.messages.services.SmsKeepAliveService.stop(context.applicationContext)
                 }
                 LowBatteryCheckWorker.sync(context.applicationContext)
             }
@@ -1131,6 +1135,8 @@ fun NotificationForwardEmbeddedScreen() {
     val cfg = remember { NotificationForwardConfig(context) }
     var enabled by remember { mutableStateOf(cfg.enabled) }
     var ignoreOngoing by remember { mutableStateOf(cfg.ignoreOngoing) }
+    var saveSms by remember { mutableStateOf(cfg.saveSystemSms) }
+    var forwardSms by remember { mutableStateOf(cfg.forwardSystemSms) }
     var skipSystemSmsWhenDefault by remember { mutableStateOf(cfg.skipSystemSmsWhenDefault) }
     var targetPackages by remember { mutableStateOf(cfg.targetPackageNames) }
     var selectedIds by remember { mutableStateOf(cfg.channelInstanceIds) }
@@ -1206,7 +1212,7 @@ fun NotificationForwardEmbeddedScreen() {
             FeatureCard {
                 SettingSwitch(
                     title = "通知栏转发",
-                    subtitle = "监听指定 App 的状态栏通知并转发至目标通道",
+                    subtitle = "总开关。关闭后停止通知入库和通知转发，正常短信广播不受影响",
                     checked = enabled
                 ) { checked ->
                     if (checked && !hasPermission) {
@@ -1214,7 +1220,7 @@ fun NotificationForwardEmbeddedScreen() {
                         NotificationForwardListenerService.requestPermission(context)
                         return@SettingSwitch
                     }
-                    if (checked && selectedIds.isEmpty()) {
+                    if (checked && selectedIds.isEmpty() && !saveSms && !forwardSms) {
                         enableOnConfirm = true
                         choosingChannels = true
                         return@SettingSwitch
@@ -1233,6 +1239,16 @@ fun NotificationForwardEmbeddedScreen() {
                 }
 
                 SettingSwitch(
+                    title = "保存系统短信通知到会话",
+                    subtitle = "仅处理已选短信应用。需打开通知栏转发总开关。",
+                    checked = saveSms
+                ) { saveSms = it; cfg.saveSystemSms = it }
+                SettingSwitch(
+                    title = "按短信规则转发系统短信通知",
+                    subtitle = "使用短信规则和短信通道，独立于保存开关。需打开通知栏转发总开关。",
+                    checked = forwardSms
+                ) { forwardSms = it; cfg.forwardSystemSms = it }
+                SettingSwitch(
                     title = "默认短信正常时跳过系统短信通知",
                     subtitle = "开启后：若本应用已正常持有默认短信权限，自动忽略系统信息通知防重复；若被系统夺回默认权限，则自动通过通知兜底转发",
                     checked = skipSystemSmsWhenDefault
@@ -1248,7 +1264,7 @@ fun NotificationForwardEmbeddedScreen() {
             FeatureCard {
                 Text("🛡️ 系统短信通知监听兜底（防夺权模式）", fontSize = 15.sp, fontWeight = FontWeight.Bold)
                 Text(
-                    "针对 vivo/iQOO、OPPO/ColorOS、魅族/Flyme 等频繁自动将默认短信切换回系统「信息」、或验证码仅在通知栏弹出的机型：一键将主流品牌系统短信包名加入监听列表，被系统夺权时依然能通过通知栏无缝兜底转发。",
+                    "针对 vivo/iQOO、OPPO/ColorOS、魅族/Flyme 等频繁自动将默认短信切换回系统「信息」、或验证码仅在通知栏弹出的机型：一键将主流品牌系统短信包名加入监听列表，请按需开启上方保存或转发开关。",
                     fontSize = 12.sp,
                     color = if (dark) Color(0xFF9CA3AF) else TextSecondary
                 )

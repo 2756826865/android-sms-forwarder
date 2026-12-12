@@ -64,6 +64,8 @@ class LowBatterySettingsActivity : SimpleActivity() {
             LowBatteryCheckWorker.sync(applicationContext)
             if (isChecked) {
                 org.fossify.messages.services.SmsKeepAliveService.ensureStarted(applicationContext)
+            } else {
+                org.fossify.messages.services.SmsKeepAliveService.stop(applicationContext)
             }
         }
 
@@ -83,6 +85,8 @@ class LowBatterySettingsActivity : SimpleActivity() {
                 }
                 org.fossify.messages.helpers.HardwareAlertManager.resetKnownSimBaselineToCurrent(applicationContext)
                 org.fossify.messages.services.SmsKeepAliveService.ensureStarted(applicationContext)
+            } else {
+                org.fossify.messages.services.SmsKeepAliveService.stop(applicationContext)
             }
             LowBatteryCheckWorker.sync(applicationContext)
         }

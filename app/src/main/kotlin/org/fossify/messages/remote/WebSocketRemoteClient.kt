@@ -26,6 +26,7 @@ class WebSocketRemoteClient(
     context: Context,
     private val sourceInstanceId: String? = null,
     private val onStatus: (String) -> Unit,
+    isOffline: () -> Boolean = { false },
 ) {
     private val context: Context = context.applicationContext
     private val http = OkHttpClient.Builder()
@@ -36,11 +37,10 @@ class WebSocketRemoteClient(
     @Volatile
     private var webSocket: WebSocket? = null
     private val connectionGeneration = AtomicLong()
-    private val networkWakeup = ReconnectWakeup()
+    private val networkWakeup = ReconnectWakeup(isOffline)
     private val running = AtomicBoolean(false)
     private val isAuthenticated = AtomicBoolean(false)
-    private val retryDelayMs = AtomicLong(INITIAL_RETRY_DELAY_MS)
-    private val sessionAuthenticatedOnce = AtomicBoolean(false)
+    private val reconnectBackoff = StreamReconnectBackoff()
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
@@ -50,10 +50,9 @@ class WebSocketRemoteClient(
         }
 
         Thread {
-            retryDelayMs.set(INITIAL_RETRY_DELAY_MS)
             while (running.get()) {
                 isAuthenticated.set(false)
-                sessionAuthenticatedOnce.set(false)
+                reconnectBackoff.beginAttempt()
                 val repo = RemoteSourceRepository.getInstance(context)
                 val instance = sourceInstanceId?.let { repo.getSourceById(it) }
                 if (instance == null || !instance.enabled) {
@@ -88,15 +87,8 @@ class WebSocketRemoteClient(
                     repo.updateConnectionState(instance.id, RemoteSourceConnectionState.ERROR, errorMessage = err)
                 }
                 if (running.get()) {
-                    val sleepMs = if (sessionAuthenticatedOnce.get()) {
-                        INITIAL_RETRY_DELAY_MS.also { retryDelayMs.set(INITIAL_RETRY_DELAY_MS * 2) }
-                    } else {
-                        val current = retryDelayMs.get()
-                        retryDelayMs.set((current * 2).coerceAtMost(MAX_RETRY_DELAY_MS))
-                        current
-                    }
                     try {
-                        networkWakeup.await(sleepMs)
+                        networkWakeup.await(reconnectBackoff.nextDelayMillis())
                     } catch (_: InterruptedException) {
                         break
                     }
@@ -155,8 +147,7 @@ class WebSocketRemoteClient(
                 val noAuthMode = token.isBlank()
                 isAuthenticated.set(noAuthMode)
                 if (noAuthMode) {
-                    retryDelayMs.set(INITIAL_RETRY_DELAY_MS)
-                    sessionAuthenticatedOnce.set(true)
+                    reconnectBackoff.onConnected()
                     onStatus("WebSocket 已连接 · 无鉴权模式")
                     repo.updateConnectionState(activeInstanceId, RemoteSourceConnectionState.READY)
                 } else {
@@ -227,8 +218,7 @@ class WebSocketRemoteClient(
         }
         if (action == "auth_ok" || action == "auth_success") {
             isAuthenticated.set(true)
-            retryDelayMs.set(INITIAL_RETRY_DELAY_MS)
-            sessionAuthenticatedOnce.set(true)
+            reconnectBackoff.onConnected()
             onStatus("WebSocket 认证成功 · 就绪")
             if (activeInstanceId.isNotBlank()) {
                 repo.updateConnectionState(activeInstanceId, RemoteSourceConnectionState.READY)
@@ -373,8 +363,6 @@ class WebSocketRemoteClient(
 
     companion object {
         private const val TAG = "WebSocketRemoteClient"
-        private const val INITIAL_RETRY_DELAY_MS = 5_000L
-        private const val MAX_RETRY_DELAY_MS = 30_000L
         private val activeClients = ConcurrentHashMap<String, WebSocketRemoteClient>()
 
         internal fun normalizeSimSlotToken(raw: String): String? {

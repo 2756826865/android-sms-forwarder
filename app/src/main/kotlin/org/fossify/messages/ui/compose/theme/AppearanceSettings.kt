@@ -42,7 +42,11 @@ internal fun resolveAppearanceSummary(settings: Appearance): String {
         AESTHETIC_THEME_PRESETS.firstOrNull { it.colorInt == settings.keyColor }?.name
             ?: if (settings.keyColor != 0) "#%06X".format(settings.keyColor and 0xFFFFFF) else "星际钴蓝"
     }
-    val uiStyle = if (settings.material) "现代卡片" else "圆润分组"
+    val uiStyle = when {
+        settings.coui -> "COUI 风格"
+        settings.material -> "现代卡片"
+        else -> "圆润分组"
+    }
     return "$colorName · $modeName · $uiStyle"
 }
 
@@ -51,17 +55,33 @@ internal val LocalSetAppearance = staticCompositionLocalOf<(Appearance) -> Unit>
 
 internal fun loadAppearanceFromPrefs(context: android.content.Context): Appearance {
     val prefs = context.getSharedPreferences("gateway_appearance", android.content.Context.MODE_PRIVATE)
+    val settings = appearanceFromValues(prefs.all)
+    return if (settings.font == "custom" &&
+        (settings.fontRevision == 0L || !GatewayAsset.FONT.file(context).isFile)
+    ) settings.copy(font = "system", fontRevision = 0L) else settings
+}
+
+internal fun appearanceFromValues(values: Map<String, *>): Appearance {
+    val material = values["material"] == true
     return Appearance(
-        mode = prefs.getInt("mode", 0),
-        dynamic = prefs.getBoolean("dynamic", false),
-        accent = prefs.getInt("accent", 0),
-        amoled = prefs.getBoolean("amoled", false),
-        blur = prefs.getBoolean("blur", false),
-        keyColor = prefs.getInt("key_color", DEFAULT_AESTHETIC_KEY_COLOR),
-        palette = prefs.getString("palette", "TonalSpot") ?: "TonalSpot",
-        spec2025 = prefs.getBoolean("spec2025", true),
-        floating = prefs.getBoolean("floating", true),
-        material = prefs.getBoolean("material", false),
+        mode = values["mode"] as? Int ?: 0,
+        dynamic = values["dynamic"] == true,
+        accent = values["accent"] as? Int ?: 0,
+        amoled = values["amoled"] == true,
+        blur = values["blur"] == true,
+        keyColor = values["key_color"] as? Int ?: DEFAULT_AESTHETIC_KEY_COLOR,
+        palette = values["palette"] as? String ?: "TonalSpot",
+        spec2025 = values["spec2025"] != false,
+        floating = values["floating"] != false,
+        material = material,
+        coui = !material && values["coui"] == true,
+        dashboardLayout = DashboardLayout.fromPreference(values["dashboard_layout"] as? String),
+        cardOrder = DashboardCard.order(values["card_order"] as? String),
+        showBadge = values["show_badge"] != false,
+        wallpaper = values["wallpaper_revision"] as? Long ?: 0L,
+        wallpaperOpacity = (values["wallpaper_opacity"] as? Int ?: 22).coerceIn(5, 60),
+        font = values["font"] as? String ?: "system",
+        fontRevision = values["font_revision"] as? Long ?: 0L,
     )
 }
 
@@ -76,6 +96,14 @@ internal data class Appearance(
     val spec2025: Boolean = true,
     val floating: Boolean = true,
     val material: Boolean = false,
+    val coui: Boolean = false,
+    val cardOrder: List<DashboardCard> = DashboardCard.entries,
+    val showBadge: Boolean = true,
+    val wallpaper: Long = 0L,
+    val wallpaperOpacity: Int = 22,
+    val font: String = "system",
+    val fontRevision: Long = 0L,
+    val dashboardLayout: DashboardLayout = DashboardLayout.AUTO,
 )
 
 @Composable

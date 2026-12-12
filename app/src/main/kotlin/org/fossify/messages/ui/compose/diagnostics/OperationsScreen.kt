@@ -71,6 +71,8 @@ import org.fossify.messages.helpers.DeviceCompatHelper
 import org.fossify.messages.helpers.RecentTasksVisibility
 import org.fossify.messages.observability.bundle.DiagnosticBundleGenerator
 import org.fossify.messages.observability.log.LogLevel
+import org.fossify.messages.services.BackgroundActivityStats
+import org.fossify.messages.services.SmsNotificationStats
 import org.fossify.messages.services.SmsKeepAliveService
 import org.fossify.messages.ui.common.UiState
 import org.fossify.messages.ui.compose.theme.BrandGreen
@@ -425,6 +427,33 @@ fun OperationsContent(
                                     fontSize = 11.sp,
                                     color = if (keepAliveEnabled) BrandGreen else secondaryTextColor,
                                     maxLines = 3
+                                )
+                                val stats by BackgroundActivityStats.current.collectAsState()
+                                Text(
+                                    text = stringResource(
+                                        R.string.gateway_background_activity,
+                                        stats.serviceStarts,
+                                        stats.reusedReceipts,
+                                        stats.recoveryScans,
+                                        stats.emptyAlertChecks,
+                                    ),
+                                    fontSize = 11.sp,
+                                    color = secondaryTextColor,
+                                )
+                                Text(
+                                    text = stringResource(
+                                        R.string.gateway_notification_events,
+                                        SmsNotificationStats.POSTED.count.collectAsState().value,
+                                        SmsNotificationStats.SUMMARY.count.collectAsState().value,
+                                        SmsNotificationStats.EMPTY.count.collectAsState().value,
+                                        SmsNotificationStats.DUPLICATE.count.collectAsState().value,
+                                        SmsNotificationStats.INSERTED.count.collectAsState().value,
+                                        SmsNotificationStats.WRITE_FAILED.count.collectAsState().value,
+                                        SmsNotificationStats.FORWARD_CHECK.count.collectAsState().value,
+                                        SmsNotificationStats.EXISTING.count.collectAsState().value,
+                                    ),
+                                    fontSize = 11.sp,
+                                    color = secondaryTextColor,
                                 )
                             }
                             Switch(

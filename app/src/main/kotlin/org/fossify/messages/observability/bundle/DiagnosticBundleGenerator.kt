@@ -143,6 +143,16 @@ object DiagnosticBundleGenerator {
             val sources = remoteRepo.sourcesFlow.value
             root.put("gatewayState", JSONObject().apply {
                 put("keepAliveServiceEnabled", mf.keepAliveServiceEnabled)
+                val stats = org.fossify.messages.services.BackgroundActivityStats.current.value
+                put("processServiceStartCommands", stats.serviceStarts)
+                put("processSmsServiceReuses", stats.reusedReceipts)
+                put("processSmsRecoveryScans", stats.recoveryScans)
+                put("processEmptyAlertChecks", stats.emptyAlertChecks)
+                put("processSmsNotificationEvents", JSONObject().apply {
+                    for (event in org.fossify.messages.services.SmsNotificationStats.entries) {
+                        put(event.name, event.count.value)
+                    }
+                })
                 put("keepAliveObservedStatus", org.fossify.messages.services.SmsKeepAliveService.observedStatus(context))
                 put("notificationListenerEnabled", org.fossify.messages.services.NotificationForwardListenerService.isNotificationAccessGranted(context))
                 put("forwardingPaused", org.fossify.messages.forwarding.ForwardingPauseController.isPaused(context))

@@ -20,12 +20,13 @@ class TelegramRemotePoller(
     private val sourceInstanceId: String? = null,
     private val onStatus: (String) -> Unit,
     private val isCurrent: () -> Boolean = { true },
+    isOffline: () -> Boolean = { false },
 ) {
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(35, TimeUnit.SECONDS)
         .build()
-    private val networkWakeup = ReconnectWakeup()
+    private val networkWakeup = ReconnectWakeup(isOffline)
     private val running = AtomicBoolean(false)
     @Volatile
     private var workerThread: Thread? = null
@@ -43,23 +44,31 @@ class TelegramRemotePoller(
         lastUpdateId = offsetPrefs.getLong(offsetKey(), 0L)
         Thread {
             onStatus("已启动 Telegram Bot 长轮询 (offset=$lastUpdateId)…")
+            val backoff = PollRetryDelay()
             while (running.get() && isCurrent()) {
-                try {
+                val retryAfter = try {
                     pollUpdates()
-                } catch (e: Throwable) {
+                } catch (_: InterruptedException) {
+                    break
+                } catch (e: Exception) {
+                    if (!running.get() || !isCurrent()) break
                     Log.e(TAG, "TG poll error", e)
                     val err = "轮询异常：${e.message ?: e.javaClass.simpleName}"
                     onStatus(err)
-                    sourceInstanceId?.takeIf { isCurrent() }
-                        ?.let { id ->
-                            RemoteSourceRepository.getInstance(context)
-                                .updateConnectionState(id, RemoteSourceConnectionState.ERROR, errorMessage = err)
-                        }
-                    try {
-                        networkWakeup.await(5_000)
-                    } catch (_: InterruptedException) {
-                        break
+                    sourceInstanceId?.let { id ->
+                        RemoteSourceRepository.getInstance(context)
+                            .updateConnectionState(id, RemoteSourceConnectionState.ERROR, errorMessage = err)
                     }
+                    0L
+                }
+                if (!running.get() || !isCurrent()) break
+                val waitMs = backoff.afterPoll(retryAfter)
+                try {
+                    // A network change may shorten local backoff, never a server rate limit.
+                    if (retryAfter != null && retryAfter > 0) Thread.sleep(waitMs)
+                    else if (waitMs > 0) networkWakeup.await(waitMs)
+                } catch (_: InterruptedException) {
+                    break
                 }
             }
         }.apply {
@@ -153,12 +162,13 @@ class TelegramRemotePoller(
         RETRYABLE_FAILURE
     }
 
-    private fun pollUpdates() {
+    /** Null on success, otherwise the server minimum delay in seconds (zero for local backoff). */
+    private fun pollUpdates(): Long? {
         val repo = RemoteSourceRepository.getInstance(context)
         val instance = sourceInstanceId?.let { repo.getSourceById(it) }
         if (instance == null || !instance.enabled) {
             networkWakeup.await(5_000)
-            return
+            return null
         }
 
         val token = instance.optString("botToken")
@@ -167,7 +177,7 @@ class TelegramRemotePoller(
             if (isCurrent())
                 repo.updateConnectionState(instance.id, RemoteSourceConnectionState.CONFIG_REQUIRED)
             networkWakeup.await(10_000)
-            return
+            return null
         }
 
         val rawHost = instance.optString("customHost")
@@ -179,12 +189,12 @@ class TelegramRemotePoller(
                 repo.updateConnectionState(instance.id, RemoteSourceConnectionState.ERROR, errorMessage = err)
             }
             networkWakeup.await(15_000)
-            return
+            return null
         }
 
         if (!checkWebhookConflict(baseUrl, token, instance.id)) {
             networkWakeup.await(15_000)
-            return
+            return null
         }
 
         val url = "$baseUrl/bot$token/getUpdates?offset=${lastUpdateId + 1}&timeout=25"
@@ -193,11 +203,12 @@ class TelegramRemotePoller(
         http.newCall(request).execute().use { response ->
             val body = response.body?.string().orEmpty()
             if (!response.isSuccessful || body.isBlank()) {
-                val err = "HTTP ${response.code}: $body"
+                val err = "HTTP ${response.code}: ${response.message}"
                 onStatus(err)
                 if (isCurrent())
                     repo.updateConnectionState(instance.id, RemoteSourceConnectionState.ERROR, errorCode = response.code, errorMessage = err)
-                return
+                val error = runCatching { JSONObject(body) }.getOrNull()
+                return retryAfterSeconds(response, error)
             }
             val json = JSONObject(body)
             if (!json.optBoolean("ok", false)) {
@@ -206,15 +217,15 @@ class TelegramRemotePoller(
                 onStatus(err)
                 if (isCurrent())
                     repo.updateConnectionState(instance.id, RemoteSourceConnectionState.ERROR, errorMessage = err)
-                return
+                return retryAfterSeconds(response, json)
             }
 
             if (isCurrent())
                 repo.updateConnectionState(instance.id, RemoteSourceConnectionState.READY)
 
-            val result = json.optJSONArray("result") ?: return
+            val result = json.optJSONArray("result") ?: return 0L
             for (i in 0 until result.length()) {
-                if (!running.get()) return
+                if (!running.get()) return null
                 val update = result.optJSONObject(i) ?: continue
                 val updateId = update.optLong("update_id", 0L)
                 val processResult = processUpdate(update, baseUrl, token, instance.id)
@@ -223,11 +234,19 @@ class TelegramRemotePoller(
                     offsetPrefs.edit().putLong(offsetKey(), lastUpdateId).apply()
                 } else if (processResult == UpdateProcessResult.RETRYABLE_FAILURE) {
                     Log.w(TAG, "Update $updateId encountered retryable failure; offset remaining at $lastUpdateId")
-                    break
+                    return 0L
                 }
             }
         }
+        return null
     }
+
+    private fun retryAfterSeconds(response: okhttp3.Response, json: JSONObject?): Long =
+        maxOf(
+            response.header("Retry-After")?.trim()?.toLongOrNull() ?: 0L,
+            json?.optJSONObject("parameters")?.optLong("retry_after", 0L) ?: 0L,
+            0L,
+        )
 
     /**
      * Computes the end index of the leading mention + command token prefix so `@mention` inside the SMS body

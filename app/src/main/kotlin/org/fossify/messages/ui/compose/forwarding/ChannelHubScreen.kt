@@ -651,7 +651,7 @@ fun ChannelHubScreen(
     val secondaryTextColor = if (isDark) Color(0xFF9CA3AF) else TextSecondary
 
     Scaffold(
-        containerColor = pageBgColor,
+        containerColor = if (org.fossify.messages.ui.compose.theme.LocalAppearance.current.wallpaper != 0L) androidx.compose.ui.graphics.Color.Transparent else pageBgColor,
         contentWindowInsets = WindowInsets(0, 0, 0, 0)
     ) { innerPadding ->
         Column(

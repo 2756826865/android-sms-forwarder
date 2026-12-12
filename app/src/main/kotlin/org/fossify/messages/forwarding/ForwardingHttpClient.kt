@@ -112,7 +112,11 @@ internal object ForwardingHttpClient {
             .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
             .build()
 
-    data class HttpTextResponse(val statusCode: Int, val body: String)
+    data class HttpTextResponse(val statusCode: Int, val body: String, val retryAt: Long? = null) {
+        internal fun checkCooldown() {
+            if (retryAt != null && statusCode in listOf(429, 503)) throw HttpRetryAfter(statusCode, retryAt)
+        }
+    }
 
     fun executeRaw(
         url: String,
@@ -154,6 +158,7 @@ internal object ForwardingHttpClient {
             callClient.newCall(builder.build()).execute().use { response ->
                 HttpTextResponse(
                     statusCode = response.code,
+                    retryAt = retryDeadline(response.header("Retry-After"), System.currentTimeMillis(), response.header("Date")),
                     body = response.body?.string().orEmpty(),
                 )
             }
@@ -185,6 +190,7 @@ internal object ForwardingHttpClient {
             connectTimeoutMs = connectTimeoutMs,
             readTimeoutMs = readTimeoutMs,
         )
+        res.checkCooldown()
         check(res.statusCode in 200..299) {
             val detail = runCatching {
                 JSONObject(res.body).optString("message")

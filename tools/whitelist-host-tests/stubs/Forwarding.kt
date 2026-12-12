@@ -9,3 +9,11 @@ class MultiForwardConfig(context:Context) {
  fun appendWebSocketRemoteLog(s:String) {}
  fun appendEmailRemoteLog(s:String) {}
 }
+
+class MqttRemoteClient(context:Context,sourceInstanceId:String,brokerUrl:String,commandTopic:String,
+    replyTopic:String,username:String,password:String,qos:Int) {
+    fun start() {}
+    fun stop() {}
+    fun onNetworkChanged() {}
+    fun sendReply(body:String) = false
+}

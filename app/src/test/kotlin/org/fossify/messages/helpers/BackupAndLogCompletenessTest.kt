@@ -26,6 +26,7 @@ class BackupAndLogCompletenessTest {
                         "spec2025" to true,
                         "floating" to true,
                         "material" to false,
+                        "dashboard_layout" to "COMPACT",
                         "aesthetic_v2_migrated" to true,
                     )
                 )
@@ -119,6 +120,7 @@ class BackupAndLogCompletenessTest {
 
         val parsed = BackupPreferences.parse(fullPayload)
         assertEquals(0xFF0F8A5F.toInt(), parsed.getValue("gateway_appearance")["key_color"])
+        assertEquals("COMPACT", parsed.getValue("gateway_appearance")["dashboard_layout"])
         assertEquals(true, parsed.getValue("gateway_appearance")["aesthetic_v2_migrated"])
         assertEquals("香港保号卡", parsed.getValue("multi_channel_forwarding")["sim_two_label"])
         assertEquals(setOf("pushplus", "dingtalk"), parsed.getValue("multi_channel_forwarding")["instance_managed_legacy_types_v1"])

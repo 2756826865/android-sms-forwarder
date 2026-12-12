@@ -27,6 +27,31 @@ class ReconnectWakeupTest {
     }
 
     @Test
+    fun offlineWaitIgnoresShortRetryAndWakesOnRecovery() {
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val wakeup = ReconnectWakeup {
+            entered.countDown()
+            true
+        }
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val retry = executor.submit<Boolean> {
+                wakeup.await(1)
+                true
+            }
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            try {
+                retry.get(100, TimeUnit.MILLISECONDS)
+                error("offline retry used the normal delay")
+            } catch (_: TimeoutException) {}
+            wakeup.signal()
+            assertTrue(retry.get(2, TimeUnit.SECONDS))
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
     fun networkChangeWakesOneExistingLoop() {
         val wakeup = ReconnectWakeup()
         val executor = Executors.newSingleThreadExecutor()

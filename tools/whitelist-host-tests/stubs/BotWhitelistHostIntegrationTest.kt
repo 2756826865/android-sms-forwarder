@@ -29,8 +29,9 @@ class BotWhitelistHostIntegrationTest {
         .put("message_id",12).put("from",JSONObject().put("id",123456))
         .put("chat",JSONObject().put("id",if(group)-100123456 else 123456).put("type",if(group)"supergroup" else "private"))
         .put("text",text))
-    private fun process(poller:TelegramRemotePoller,update:JSONObject) = TelegramRemotePoller::class.java
-        .getDeclaredMethod("processUpdate",JSONObject::class.java,String::class.java,String::class.java,String::class.java)
+    private fun process(poller:TelegramRemotePoller,update:JSONObject) = TelegramRemotePoller::class.java.apply {
+            getDeclaredField("botUsername").apply { isAccessible = true }.set(poller, "test_bot")
+        }.getDeclaredMethod("processUpdate",JSONObject::class.java,String::class.java,String::class.java,String::class.java)
         .apply { isAccessible=true }.invoke(poller,update,"unused","fake-token","test-source")
 
     @Test fun telegramUnlistedUserGetsIdsThroughOriginalChatWithoutSmsOrAutomaticEnrollment() {

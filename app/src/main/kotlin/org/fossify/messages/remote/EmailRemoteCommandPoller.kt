@@ -24,8 +24,9 @@ class EmailRemoteCommandPoller(
     private val context: Context,
     private val sourceInstanceId: String? = null,
     private val isCurrent: () -> Boolean = { true },
+    isOffline: () -> Boolean = { false },
 ) {
-    private val networkWakeup = ReconnectWakeup()
+    private val networkWakeup = ReconnectWakeup(isOffline)
     private val running = AtomicBoolean(false)
     private var loopThread: Thread? = null
     private val activeSocket = java.util.concurrent.atomic.AtomicReference<Socket?>()

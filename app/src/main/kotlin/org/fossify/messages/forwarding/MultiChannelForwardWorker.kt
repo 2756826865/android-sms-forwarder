@@ -75,11 +75,22 @@ class MultiChannelForwardWorker(
     override suspend fun doWork(): Result {
         val store = ForwardingHistoryStore(applicationContext)
         val historyId = inputData.getString(KEY_HISTORY_RECORD_ID).orEmpty()
-        val safeRetry = runAttemptCount > 0 && (store.record(historyId)?.status == ForwardingHistoryStore.STATUS_RETRY ||
+        val record = store.record(historyId)
+        val cooldown = applicationContext.getSharedPreferences("forwarding_cooldowns", Context.MODE_PRIVATE)
+        val scopeKey = inputData.getString(KEY_INSTANCE_ID)?.takeIf { it.isNotBlank() }?.let { "instance:$it" }
+            ?: inputData.getString(KEY_TARGET_CHANNEL)?.takeIf { it in ForwardingChannels.networkChannels }
+                ?.let { "channel:$it" }
+        if (scopeKey != null && cooldown.getLong(scopeKey, 0L) > System.currentTimeMillis()) {
+            return Result.retry()
+        }
+        // Waiting does not claim the submission or increment the durable delivery attempt.
+        if (record?.waitingForServer(System.currentTimeMillis()) == true) {
+            return Result.retry()
+        }
+        val safeRetry = runAttemptCount > 0 && (record?.status == ForwardingHistoryStore.STATUS_RETRY ||
             (inputData.getString(KEY_TARGET_CHANNEL) == ForwardingChannels.SMS_DIRECT &&
                 SmsDirectBillingPolicy.canResumePreparation(store.smsPhase(historyId))))
         val original = receivedSimSnapshot() ?: ForwardingSimSnapshot(-1, "未知接收卡", "", "")
-        val record = store.record(historyId)
         val firstAttempt = runAttemptCount == 0 && (record?.attempts ?: 0) == 0
         val unresolvedSim =
             original.slotIndex < 0 && !inputData.getBoolean(KEY_BODY_ALREADY_RENDERED, false)
@@ -301,6 +312,8 @@ class MultiChannelForwardWorker(
         var outcomeUnknown = false
         val successes = mutableListOf<String>()
         val failures = mutableListOf<String>()
+        var retryAt = 0L
+        val failureDetails = mutableListOf<String>()
         val skippedReasons = mutableListOf<String>()
 
         suspend fun runChannel(name: String, channelKey: String, action: suspend () -> Unit) {
@@ -323,6 +336,15 @@ class MultiChannelForwardWorker(
                     if (it is kotlinx.coroutines.CancellationException) throw it
                     outcomeUnknown = outcomeUnknown || DeliveryFailurePolicy.isUnknown(it)
                     val detail = it.message ?: it.javaClass.simpleName
+                    if (it is HttpRetryAfter) {
+                        retryAt = maxOf(retryAt, it.deadline)
+                        val key = if (targetInstanceId.isNotBlank()) "instance:$targetInstanceId" else "channel:$targetChannel"
+                        val prefs = applicationContext.getSharedPreferences("forwarding_cooldowns", Context.MODE_PRIVATE)
+                        synchronized(prefs) {
+                            if (retryAt > prefs.getLong(key, 0L)) prefs.edit().putLong(key, retryAt).commit()
+                        }
+                    }
+                    failureDetails += detail
                     failures += "$name：$detail"
                     operationId?.let { 
                         ShadowRepository.recordStep(applicationContext, it, "CHANNEL_REQUEST", "FAILED", "$name: $detail")
@@ -1006,39 +1028,10 @@ class MultiChannelForwardWorker(
         }
         Log.d(TAG, "result: successes=$successes, failures=$failures, attempt=$runAttemptCount, isTest=$isTest")
 
-        // 识别是否属于限流错误（短信轰炸/高频并发时触发平台频率限制，必须延迟重试确保一条不漏）
-        fun isRateLimitError(msg: String): Boolean {
-            val rateKeywords = listOf(
-                "429", "too many", "freq", "rate limit", "ratelimit", "limit exceeded",
-                "频繁", "频率", "限流", "超限", "130101", "45009", "9499", "11232"
-            )
-            return rateKeywords.any { msg.contains(it, ignoreCase = true) }
-        }
-
-        // 识别是否属于永久性凭据/配置错误（不可通过无脑重试解决）
-        val permanentHttpStatusRegex = Regex(
-            """(?:HTTP(?:/\d(?:\.\d)?)?\s+|状态码[:：\s]*|status(?:\s+code)?[:=\s]+|^)(400|401|403|404|405|422)\b""",
-            RegexOption.IGNORE_CASE,
-        )
-        fun isPermanentError(msg: String): Boolean {
-            if (isRateLimitError(msg)) return false
-            if (permanentHttpStatusRegex.containsMatchIn(msg)) return true
-            val permanentKeywords = listOf(
-                "令牌不正确", "令牌无效", "invalid token", "token invalid", "token expired",
-                "未配置", "配置不完整", "unauthorized", "invalid secret",
-                "不正确", "不存在", "签名错误", "签名不匹配"
-            )
-            return permanentKeywords.any { msg.contains(it, ignoreCase = true) }
-        }
-
-        val allFailuresArePermanent = failures.isNotEmpty() && failures.all { isPermanentError(it) }
-        val hitRateLimit = failures.any { isRateLimitError(it) }
-        val maxRetryAttempts = if (hitRateLimit) 6 else 3
-        // Retrying the whole Worker after one channel succeeded would submit that channel
-        // again.
         val canRetry = !smsDirectAttempted && !isTest && !outcomeUnknown &&
-            inputData.getString(KEY_GROUP_PLAN).isNullOrBlank() &&
-            successes.isEmpty() && !allFailuresArePermanent && runAttemptCount < maxRetryAttempts
+            inputData.getString(KEY_GROUP_PLAN).isNullOrBlank() && successes.isEmpty() &&
+            (retryAt == 0L || previousRecord != null) &&
+            ForwardingQueuePolicy.shouldRetry(failureDetails, previousRecord?.attempts ?: runAttemptCount)
 
         when {
             outcomeUnknown -> {
@@ -1074,7 +1067,7 @@ class MultiChannelForwardWorker(
                 Result.success()
             }
             canRetry -> {
-                if (historyRecordId.isNotBlank()) history.markRetry(historyRecordId, failures.joinToString("；"))
+                if (historyRecordId.isNotBlank()) history.markRetry(historyRecordId, failures.joinToString("；"), retryAt)
                 Log.d(TAG, "result: retry (transient network error)")
                 Result.retry()
             }
@@ -1138,7 +1131,7 @@ class MultiChannelForwardWorker(
             RichCardFormatter.buildDingTalkPayload(title, content, rawSmsBody, richEnabled, maskCode)
         )
         check(result.optInt("errcode", -1) == 0) {
-            result.optString("errmsg", "钉钉接口拒绝请求")
+            result.optString("errmsg", "钉钉接口拒绝请求") + "（错误码 ${result.optInt("errcode", -1)}）"
         }
     }
 
@@ -1164,7 +1157,7 @@ class MultiChannelForwardWorker(
         val result = postJson(webhook, payload)
         val code = if (result.has("StatusCode")) result.optInt("StatusCode", -1) else result.optInt("code", -1)
         check(code == 0) {
-            result.optString("msg", result.optString("StatusMessage", "飞书接口拒绝请求"))
+            result.optString("msg", result.optString("StatusMessage", "飞书接口拒绝请求")) + "（错误码 $code）"
         }
     }
 
@@ -1200,7 +1193,7 @@ class MultiChannelForwardWorker(
                 .put("safe", 0)
         )
         check(result.optInt("errcode", -1) == 0) {
-            result.optString("errmsg", "企业微信接口拒绝请求")
+            result.optString("errmsg", "企业微信接口拒绝请求") + "（错误码 ${result.optInt("errcode", -1)}）"
         }
     }
 
@@ -1218,7 +1211,7 @@ class MultiChannelForwardWorker(
             RichCardFormatter.buildWeComBotPayload(title, content, rawSmsBody, richEnabled, maskCode)
         )
         check(result.optInt("errcode", -1) == 0) {
-            result.optString("errmsg", "企业微信群机器人请求失败")
+            result.optString("errmsg", "企业微信群机器人请求失败") + "（错误码 ${result.optInt("errcode", -1)}）"
         }
     }
 
@@ -1325,6 +1318,7 @@ class MultiChannelForwardWorker(
             connectTimeoutMs = 10_000,
             readTimeoutMs = 12_000,
         )
+        res.checkCooldown()
         check(res.statusCode in 200..299) { "ntfy HTTP ${res.statusCode}: ${res.body.take(200)}" }
     }
 
@@ -1722,6 +1716,7 @@ class MultiChannelForwardWorker(
             connectTimeoutMs = 10_000,
             readTimeoutMs = 12_000,
         )
+        res.checkCooldown()
         successRule.requireAccepted(res.statusCode, res.body)
     }
 

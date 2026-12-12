@@ -213,6 +213,7 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
             RemoteSourceType.TELEGRAM -> {
                 var handleRef: RuntimeHandle.Telegram? = null
                 val poller = TelegramRemotePoller(
+                    isOffline = networkMonitor::isOffline,
                     context = appContext,
                     sourceInstanceId = instance.id,
                     isCurrent = { handleRef?.let(::isHandleActive) == true },
@@ -230,6 +231,7 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
             RemoteSourceType.WEBSOCKET -> {
                 var handleRef: RuntimeHandle.WebSocket? = null
                 val client = WebSocketRemoteClient(
+                    isOffline = networkMonitor::isOffline,
                     context = appContext,
                     sourceInstanceId = instance.id,
                     onStatus = { status ->
@@ -249,6 +251,7 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
                 if (clientId.isNotBlank() && clientSecret.isNotBlank()) {
                     var handleRef: RuntimeHandle.DingTalk? = null
                     val client = DingTalkStreamClient(
+                        isOffline = networkMonitor::isOffline,
                         clientId = clientId,
                         clientSecret = clientSecret,
                         customPrefix = instance.customCommandPrefix,
@@ -361,6 +364,7 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
                 if (botId.isNotBlank() && secret.isNotBlank()) {
                     var handleRef: RuntimeHandle.WeCom? = null
                     val client = WeComStreamClient(
+                        isOffline = networkMonitor::isOffline,
                         botId = botId,
                         secret = secret,
                         customPrefix = instance.customCommandPrefix,
@@ -425,6 +429,7 @@ class RemoteSourceRuntimeManager private constructor(private val appContext: Con
                 var handleRef: RuntimeHandle.Email? = null
                 val poller = EmailRemoteCommandPoller(
                     appContext,
+                    isOffline = networkMonitor::isOffline,
                     sourceInstanceId = instance.id,
                     isCurrent = { handleRef?.let(::isHandleActive) == true },
                 )

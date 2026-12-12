@@ -23,7 +23,10 @@ data class ForwardingHistoryRecord(
     val detail: String,
     val updatedAt: Long,
     val isTest: Boolean,
-)
+    val retryAt: Long = 0L,
+) {
+    internal fun waitingForServer(now: Long) = status in setOf("retry", "running", "queued", "waiting_network") && retryAt > now
+}
 
 class ForwardingHistoryStore(context: Context) {
     private val appContext = context.applicationContext
@@ -75,9 +78,10 @@ class ForwardingHistoryStore(context: Context) {
         try {
             val current = readRecord(db, expected.recordId)
             if (current != null && current == expected) {
-                if (current.status != status || queueObservation(expected.recordId) != detail) {
+                val observed = if (current.status == STATUS_RETRY && status == STATUS_RUNNING) STATUS_RETRY else status
+                if (current.status != observed || queueObservation(expected.recordId) != detail) {
                     // Scheduling observations are not delivery errors. Keep the original error intact.
-                    writeRecord(db, current.copy(status = status, updatedAt = System.currentTimeMillis()))
+                    writeRecord(db, current.copy(status = observed, updatedAt = System.currentTimeMillis()))
                     changed = true
                 }
                 db.update("history", ContentValues().apply {
@@ -418,6 +422,7 @@ class ForwardingHistoryStore(context: Context) {
             if (smsPhase(recordId) in setOf("sent", "failed")) it else it.copy(
                 status = STATUS_RUNNING,
                 attempts = it.attempts + 1,
+                retryAt = 0L,
                 detail = "正在发送",
                 updatedAt = System.currentTimeMillis(),
             )
@@ -447,8 +452,8 @@ class ForwardingHistoryStore(context: Context) {
         recordVerifiedSubmission(recordId)
     }
 
-    fun markRetry(recordId: String, detail: String) = update(recordId) {
-        it.copy(status = STATUS_RETRY, detail = detail, updatedAt = System.currentTimeMillis())
+    fun markRetry(recordId: String, detail: String, retryAt: Long = 0L) = update(recordId) {
+        it.copy(status = STATUS_RETRY, retryAt = retryAt, detail = detail, updatedAt = System.currentTimeMillis())
     }
 
     fun markUnknown(recordId: String, detail: String) = update(recordId) {
@@ -562,6 +567,7 @@ class ForwardingHistoryStore(context: Context) {
         .put("subscriptionId", record.subscriptionId)
         .put("status", record.status)
         .put("attempts", record.attempts)
+        .put("retryAt", record.retryAt)
         .put("detail", record.detail)
         .put("updatedAt", record.updatedAt)
         .put("isTest", record.isTest)
@@ -585,6 +591,7 @@ class ForwardingHistoryStore(context: Context) {
                         subscriptionId = item.optInt("subscriptionId", -1),
                         status = item.optString("status", STATUS_FAILED),
                         attempts = item.optInt("attempts"),
+                        retryAt = item.optLong("retryAt"),
                         detail = item.optString("detail"),
                         updatedAt = item.optLong("updatedAt"),
                         isTest = item.optBoolean("isTest"),

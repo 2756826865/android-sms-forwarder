@@ -18,15 +18,24 @@ internal class RemoteNetworkMonitor(context: Context, private val changed: () ->
     private var registered = false
     private var generation = 0L
     private var scheduled: ScheduledFuture<*>? = null
-    private var lastSignature = ""
+    private val route = RouteState<Network>()
+    @Volatile private var offline = false
+
+    fun isOffline(): Boolean = offline
+
     private val callback =
         object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) = signal()
 
             override fun onLost(network: Network) = signal()
 
-            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) =
-                signal()
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                synchronized(this@RemoteNetworkMonitor) {
+                    if (registered && route.observe(network, capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))) {
+                        signal()
+                    }
+                }
+            }
         }
 
     // Framework/OEM boundary: retain durable state and report unclassified platform failures.
@@ -36,8 +45,12 @@ internal class RemoteNetworkMonitor(context: Context, private val changed: () ->
         if (enabled == registered) return
         if (enabled) {
             try {
+                // The first callback describes the network already used by the new clients.
+                val initial = connectivity.activeNetwork
+                route.reset(initial, validated(initial))
                 connectivity.registerDefaultNetworkCallback(callback)
                 registered = true
+                offline = initial == null
             } catch (error: Exception) {
                 Log.w("RemoteNetwork", "registration failed: ${error.javaClass.simpleName}")
             }
@@ -49,29 +62,40 @@ internal class RemoteNetworkMonitor(context: Context, private val changed: () ->
                 connectivity.unregisterNetworkCallback(callback)
             } catch (_: IllegalArgumentException) {}
             registered = false
-            lastSignature = ""
+            route.reset(null, false)
+            offline = false
         }
     }
+
+    private fun validated(network: Network?) = network != null &&
+        connectivity.getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
 
     @Synchronized
     private fun signal() {
         if (!registered) return
-        val network = connectivity.activeNetwork
-        val caps = network?.let(connectivity::getNetworkCapabilities)
-        val signature =
-            "$network:" +
-                caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) +
-                ":" +
-                caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        if (signature == lastSignature) return
-        lastSignature = signature
+        // Query after the callback burst. Android may still expose the previous
+        // default route inside onLost/onAvailable during a handover.
         val token = ++generation
         scheduled?.cancel(false)
         scheduled =
             scheduler.schedule(
                 {
-                    val current = synchronized(this) { registered && generation == token }
-                    if (current) changed()
+                    val reconnect = synchronized(this) {
+                        if (!registered || generation != token) return@synchronized false
+                        val network = try {
+                            connectivity.activeNetwork
+                        } catch (_: SecurityException) {
+                            offline = false
+                            return@synchronized false
+                        }
+                        offline = network == null
+                        try {
+                            route.settle(network, validated(network))
+                        } catch (_: SecurityException) {
+                            false
+                        }
+                    }
+                    if (reconnect) changed()
                 },
                 NETWORK_DEBOUNCE_MS,
                 TimeUnit.MILLISECONDS,
@@ -80,5 +104,31 @@ internal class RemoteNetworkMonitor(context: Context, private val changed: () ->
 
     companion object {
         private const val NETWORK_DEBOUNCE_MS = 500L
+    }
+}
+
+// A LAN can remain useful without internet validation. Only wake clients on recovery.
+internal class RouteState<T : Any> {
+    private var current: T? = null
+    private var validated = false
+    private var recoveryPending = false
+
+    fun reset(network: T?, valid: Boolean) {
+        current = network
+        validated = valid
+        recoveryPending = false
+    }
+
+    fun observe(network: T, valid: Boolean): Boolean {
+        if (network != current || valid == validated) return false
+        validated = valid
+        recoveryPending = valid
+        return true
+    }
+
+    fun settle(network: T?, valid: Boolean): Boolean {
+        val reconnect = network != null && (network != current || (valid && (!validated || recoveryPending)))
+        reset(network, valid)
+        return reconnect
     }
 }

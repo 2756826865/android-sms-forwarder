@@ -28,6 +28,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -129,7 +130,7 @@ internal fun SchemeASettingsHome(
     )
 
     androidx.compose.material3.Scaffold(
-        containerColor = pageBg,
+        containerColor = if (org.fossify.messages.ui.compose.theme.LocalAppearance.current.wallpaper != 0L) androidx.compose.ui.graphics.Color.Transparent else pageBg,
         contentWindowInsets = WindowInsets(0, 0, 0, 0)
     ) { innerPadding ->
         Column(
@@ -146,7 +147,7 @@ internal fun SchemeASettingsHome(
             ) {
                 Text(
                     text = "设置",
-                    fontSize = 22.sp,
+                    fontSize = if (appearance.coui) 34.sp else 22.sp,
                     fontWeight = FontWeight.Bold,
                     color = primaryText
                 )
@@ -320,10 +321,10 @@ private fun BorderedSettingsGroupCard(
             modifier = Modifier.padding(start = 4.dp)
         )
         Surface(
-            shape = RoundedCornerShape(20.dp),
+            shape = RoundedCornerShape(if (LocalAppearance.current.coui) 26.dp else 20.dp),
             color = cardBg,
-            border = BorderStroke(1.dp, borderColor),
-            shadowElevation = 1.dp,
+            border = if (LocalAppearance.current.coui) null else BorderStroke(1.dp, borderColor),
+            shadowElevation = if (LocalAppearance.current.coui) 0.dp else 1.dp,
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.fillMaxWidth(), content = content)
@@ -355,13 +356,13 @@ private fun BorderedSettingRow(
             modifier = Modifier
                 .size(36.dp)
                 .clip(RoundedCornerShape(10.dp))
-                .background(iconBg),
+                .background(if (LocalAppearance.current.coui) Color.Transparent else iconBg),
             contentAlignment = Alignment.Center
         ) {
             androidx.compose.material3.Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = iconTint,
+                tint = if (LocalAppearance.current.coui) primaryText else iconTint,
                 modifier = Modifier.size(20.dp)
             )
         }
@@ -415,6 +416,10 @@ private fun BorderedSettingRow(
 /** Shared secondary-page chrome, using the same Miuix scaffold as upstream. */
 @Composable
 internal fun KsuSettingsPage(title: String, onBack: () -> Unit, content: @Composable (PaddingValues) -> Unit) {
+    if (LocalAppearance.current.coui) {
+        GroupedSettingsPage(title, onBack, content)
+        return
+    }
     if (LocalAppearance.current.material) {
         MaterialSettingsPage(title, onBack, content)
         return
@@ -446,4 +451,25 @@ private fun MaterialSettingsPage(title: String, onBack: () -> Unit, content: @Co
             }
         })
     }, content = content)
+}
+
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@Composable
+private fun GroupedSettingsPage(title: String, onBack: () -> Unit, content: @Composable (PaddingValues) -> Unit) {
+    val scroll = androidx.compose.material3.TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    androidx.compose.material3.Scaffold(
+        modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
+        topBar = {
+            androidx.compose.material3.LargeTopAppBar(
+                title = { Text(title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                navigationIcon = {
+                    androidx.compose.material3.FilledTonalIconButton(onClick = onBack) {
+                        androidx.compose.material3.Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回")
+                    }
+                },
+                scrollBehavior = scroll,
+            )
+        },
+        content = content,
+    )
 }

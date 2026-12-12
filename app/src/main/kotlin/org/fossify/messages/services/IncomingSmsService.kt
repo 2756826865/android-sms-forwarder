@@ -1378,7 +1378,7 @@ open class IncomingSmsService : Service() {
                 date = (date / 1000).toInt(),
                 read =
                         providerRead
-                            ?: context.messagesDB.getMessageWithId(messageId)?.read
+                            ?: context.messagesDB.getMessageWithKey(messageId, false)?.read
                             ?: false,
                 threadId = threadId,
                 isMMS = false,
@@ -1390,22 +1390,18 @@ open class IncomingSmsService : Service() {
             )
             context.getMessagesDB().runInTransaction {
                 org.fossify.messages.helpers.ConversationRefreshRevision.changed()
-                if (messageId < SYNTHETIC_MESSAGE_BASE) {
-                    val msgSec = (date / 1000).toInt()
-                    val cleanMsgBody = body.stripInvisibleAndTrim()
+                val previous = context.messagesDB.getMessageWithKey(messageId, false)
+                if (previous == null && messageId < SYNTHETIC_MESSAGE_BASE) {
                     val matchedSyn = context.messagesDB.getSyntheticMessagesBetween(
-                        SYNTHETIC_MESSAGE_BASE,
-                        msgSec - 120,
-                        msgSec + 120,
-                    ).firstOrNull { it.body.stripInvisibleAndTrim() == cleanMsgBody }
+                        SYNTHETIC_MESSAGE_BASE, message.date - 2, message.date + 2,
+                    ).singleOrNull { message.matchesLocalSms(it) }
                     if (matchedSyn != null) {
-                        context.messagesDB.delete(matchedSyn.id)
+                        context.messagesDB.deleteByKey(matchedSyn.id, false)
                         if (matchedSyn.threadId != threadId && !context.messagesDB.hasThreadMessages(matchedSyn.threadId)) {
                             context.conversationsDB.deleteThreadId(matchedSyn.threadId)
                         }
                     }
                 }
-                val previous = context.messagesDB.getMessageWithId(messageId)
                 context.messagesDB.insertOrUpdate(
                     message.copy(read = providerRead ?: previous?.read ?: message.read)
                 )
@@ -1530,6 +1526,7 @@ open class IncomingSmsService : Service() {
         }
 
         data class LocalFallbackSmsResult(
+            val write: LocalWrite,
             val resolvedAddress: String,
             val providerMessageId: Long,
             val threadId: Long,
@@ -1549,18 +1546,10 @@ open class IncomingSmsService : Service() {
         private val notifyFallbackSeq = java.util.concurrent.atomic.AtomicLong(0L)
         private val forwardingClaimLock = Any()
 
-        private fun normalizeSenderTail(sender: String): String {
-            val digits = sender.filter { it.isDigit() }
-            if (digits.length < 4) return ""
-            return if (digits.length >= 11 && digits.takeLast(11).startsWith("1")) {
-                digits.takeLast(11)
-            } else {
-                digits.takeLast(10)
-            }
-        }
+        private fun normalizeSenderTail(sender: String): String = senderKey(sender)
 
         private fun compatibleCrossPathTokens(a: CrossPathToken, b: CrossPathToken): Boolean {
-            if (a.subscriptionId >= 0 && b.subscriptionId >= 0 && a.subscriptionId != b.subscriptionId) {
+            if (a.subscriptionId != b.subscriptionId) {
                 return false
             }
             if (a.senderTail.isNotEmpty() && b.senderTail.isNotEmpty() && a.senderTail != b.senderTail) {
@@ -2009,7 +1998,7 @@ open class IncomingSmsService : Service() {
          * Must run off the main thread.
          *
          * Dedupe order:
-         * 1. If Room already has the same inbox body within ±2 min, ignore.
+         * 1. Match sender, SIM and normalized body within a bounded time window.
          * 2. If provider has the real row, import that exact row (id, threadId, address, date) into Room.
          * 3. Otherwise (provider refused/hid it), resolve/synthesize threadId and messageId and insert into Room.
          */
@@ -2020,6 +2009,7 @@ open class IncomingSmsService : Service() {
             receivedAt: Long,
             subscriptionId: Int = -1,
             status: Int = Telephony.Sms.STATUS_NONE,
+            structured: Boolean = false,
         ): LocalFallbackSmsResult? {
             check(android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
                 "local_fallback_on_main_thread"
@@ -2029,7 +2019,19 @@ open class IncomingSmsService : Service() {
             if (address.isBlank() || cleanBody.isBlank()) return null
             val appContext = context.applicationContext
             synchronized(localFallbackLock) {
-                val providerRow = findInboxMessageFromProvider(appContext, cleanBody, receivedAt)
+                val matchedConv = findMatchingConversation(appContext, address)
+                val effectiveAddress = if (
+                    matchedConv != null &&
+                    matchedConv.phoneNumber.isNotBlank() &&
+                    address.any { !it.isDigit() && it != '+' && it != ' ' && it != '-' }
+                ) {
+                    matchedConv.phoneNumber
+                } else {
+                    address
+                }
+                val providerRow = findInboxMessageFromProvider(
+                    appContext, cleanBody, receivedAt, effectiveAddress, subscriptionId, structured
+                )
                 if (providerRow != null) {
                     val resolvedAddress = providerRow.address.ifBlank { address }
                     val resolvedThreadId = providerRow.threadId.takeIf { it > 0L }
@@ -2042,23 +2044,24 @@ open class IncomingSmsService : Service() {
                     } else {
                         subscriptionId
                     }
-                    if (appContext.messagesDB.getMessageWithId(providerRow.id) == null) {
-                        runCatching {
-                            writeLocalMessageMinimal(
-                                context = appContext,
-                                address = resolvedAddress,
-                                body = providerRow.body.ifBlank { body },
-                                date = providerRow.dateMillis,
-                                messageId = providerRow.id,
-                                threadId = resolvedThreadId,
-                                subscriptionId = resolvedSubId,
-                                status = providerRow.status,
-                            )
-                        }.onFailure { error ->
-                            Log.w(TAG, "provider import write failed: ${error.javaClass.simpleName}")
-                        }
+                    val existing = appContext.messagesDB.getMessageWithKey(providerRow.id, false) != null
+                    val outcome = localWriteOutcome(existing, {
+                        appContext.messagesDB.getMessageWithKey(providerRow.id, false) != null
+                    }) {
+                        writeLocalMessageMinimal(
+                            context = appContext,
+                            address = resolvedAddress,
+                            body = providerRow.body.ifBlank { body },
+                            date = providerRow.dateMillis,
+                            messageId = providerRow.id,
+                            threadId = resolvedThreadId,
+                            subscriptionId = resolvedSubId,
+                            status = providerRow.status,
+                        )
                     }
+                    if (outcome == LocalWrite.FAILED) Log.w(TAG, "provider import write failed")
                     return LocalFallbackSmsResult(
+                        write = outcome,
                         resolvedAddress = resolvedAddress,
                         providerMessageId = providerRow.id,
                         threadId = resolvedThreadId,
@@ -2066,27 +2069,20 @@ open class IncomingSmsService : Service() {
                     )
                 }
 
-                val matchedConv = findMatchingConversation(appContext, address)
-                val effectiveAddress = if (
-                    matchedConv != null &&
-                    matchedConv.phoneNumber.isNotBlank() &&
-                    address.any { !it.isDigit() && it != '+' && it != ' ' && it != '-' }
-                ) {
-                    matchedConv.phoneNumber
-                } else {
-                    address
-                }
                 val threadId = matchedConv?.threadId?.takeIf { it > 0L }
                     ?: resolveThreadId(appContext, effectiveAddress)
 
                 val fromSeconds = ((receivedAt - SYNTHETIC_DEDUPE_WINDOW_MS) / MILLIS_PER_SECOND).toInt()
                 val toSeconds = ((receivedAt + SYNTHETIC_DEDUPE_WINDOW_MS) / MILLIS_PER_SECOND).toInt()
-                val alreadyInRoom = runCatching {
-                    appContext.messagesDB.getInboxBodiesBetween(fromSeconds, toSeconds)
-                        .any { it.stripInvisibleAndTrim() == cleanBody }
+                val alreadyInRoom = !structured && runCatching {
+                    appContext.messagesDB.getInboxSmsBetween(fromSeconds, toSeconds).any {
+                        sameSmsSource(effectiveAddress, subscriptionId, it.senderPhoneNumber, it.subscriptionId) &&
+                            it.body.stripInvisibleAndTrim() == cleanBody
+                    }
                 }.getOrDefault(false)
                 if (alreadyInRoom) {
                     return LocalFallbackSmsResult(
+                        write = LocalWrite.EXISTING,
                         resolvedAddress = effectiveAddress,
                         providerMessageId = -1L,
                         threadId = threadId,
@@ -2095,7 +2091,9 @@ open class IncomingSmsService : Service() {
                 }
 
                 val messageId = SYNTHETIC_MESSAGE_BASE + (System.nanoTime() and SYNTHETIC_MESSAGE_MASK)
-                runCatching {
+                val outcome = localWriteOutcome(false, {
+                    appContext.messagesDB.getMessageWithKey(messageId, false) != null
+                }) {
                     writeLocalMessageMinimal(
                         context = appContext,
                         address = effectiveAddress,
@@ -2106,10 +2104,10 @@ open class IncomingSmsService : Service() {
                         subscriptionId = subscriptionId,
                         status = status,
                     )
-                }.onFailure { error ->
-                    Log.w(TAG, "local fallback write failed: ${error.javaClass.simpleName}")
                 }
+                if (outcome == LocalWrite.FAILED) Log.w(TAG, "local fallback write failed")
                 return LocalFallbackSmsResult(
+                    write = outcome,
                     resolvedAddress = effectiveAddress,
                     providerMessageId = -1L,
                     threadId = threadId,
@@ -2166,6 +2164,9 @@ open class IncomingSmsService : Service() {
             context: Context,
             cleanBody: String,
             receivedAt: Long,
+            sender: String,
+            subscriptionId: Int,
+            structured: Boolean,
         ): ProviderSmsRow? {
             if (ContextCompat.checkSelfPermission(context, android.Manifest.permission.READ_SMS) !=
                 android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -2206,7 +2207,7 @@ open class IncomingSmsService : Service() {
                     val dateCol = cursor.getColumnIndex(Telephony.Sms.DATE)
                     val subCol = cursor.getColumnIndex(Telephony.Sms.SUBSCRIPTION_ID)
                     val statusCol = cursor.getColumnIndex(Telephony.Sms.STATUS)
-                    var firstMatchedRow: ProviderSmsRow? = null
+                    val matches = mutableListOf<ProviderSmsRow>()
 
                     while (cursor.moveToNext()) {
                         val body = if (bodyCol >= 0) cursor.getString(bodyCol).orEmpty() else ""
@@ -2217,7 +2218,7 @@ open class IncomingSmsService : Service() {
                             val date = if (dateCol >= 0) cursor.getLong(dateCol) else receivedAt
                             val dateMillis = if (date in 1..9999999999L) date * 1000L else date
                             val defaultSubId = android.telephony.SubscriptionManager.INVALID_SUBSCRIPTION_ID
-                            val subId = if (subCol >= 0) cursor.getInt(subCol) else defaultSubId
+                            val subId = if (subCol >= 0 && !cursor.isNull(subCol)) cursor.getInt(subCol) else defaultSubId
                             val status = if (statusCol >= 0) cursor.getInt(statusCol) else Telephony.Sms.STATUS_NONE
                             val row = ProviderSmsRow(
                                 id = id,
@@ -2228,17 +2229,15 @@ open class IncomingSmsService : Service() {
                                 subscriptionId = subId,
                                 status = status,
                             )
-                            if (id <= 0L || context.messagesDB.getMessageWithId(id) == null) {
-                                return@use row
-                            }
-                            if (firstMatchedRow == null &&
-                                kotlin.math.abs(dateMillis - receivedAt) <= BROADCAST_DEDUPE_WINDOW_MS
-                            ) {
-                                firstMatchedRow = row
-                            }
+                            if (id > 0 && sameSmsSource(sender, subscriptionId, address, subId) &&
+                                (!structured || dateMillis == receivedAt)) matches += row
                         }
                     }
-                    firstMatchedRow
+                    matches.uniqueNearest(receivedAt) { it.dateMillis }?.takeIf {
+                        // A previously imported row outside the broadcast window may be an older repeat.
+                        kotlin.math.abs(it.dateMillis - receivedAt) <= BROADCAST_DEDUPE_WINDOW_MS ||
+                            context.messagesDB.getMessageWithKey(it.id, false) == null
+                    }
                 }
             }.getOrNull()
         }

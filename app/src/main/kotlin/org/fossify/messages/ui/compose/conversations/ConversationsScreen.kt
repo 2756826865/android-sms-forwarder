@@ -172,7 +172,7 @@ fun ConversationsScreen(
     }
 
     Scaffold(
-        containerColor = pageBgColor,
+        containerColor = if (org.fossify.messages.ui.compose.theme.LocalAppearance.current.wallpaper != 0L) androidx.compose.ui.graphics.Color.Transparent else pageBgColor,
         floatingActionButton = {
             FloatingActionButton(
                 onClick = {

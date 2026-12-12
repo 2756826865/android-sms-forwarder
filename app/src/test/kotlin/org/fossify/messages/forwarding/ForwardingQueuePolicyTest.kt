@@ -77,4 +77,16 @@ class ForwardingQueuePolicyTest {
         assertEquals("multi-forward-sms-123-instance_abc", ForwardingQueuePolicy.uniqueName("sms-123", "instance_abc"))
         assertEquals("fallback-uuid", ForwardingQueuePolicy.uniqueName("fallback-uuid", "instance_abc"))
     }
+
+    @Test fun quotaRetriesAreBoundedAndDoNotMatchUnrelatedDigits() {
+        for (code in listOf("HTTP 429", "错误码 130101", "错误码 45009", "错误码 9499", "错误码 11232")) {
+            assertTrue(ForwardingQueuePolicy.shouldRetry(listOf(code), 5))
+            assertFalse(ForwardingQueuePolicy.shouldRetry(listOf(code), 6))
+        }
+        assertFalse(ForwardingQueuePolicy.shouldRetry(listOf("request 14291"), 3))
+        assertFalse(ForwardingQueuePolicy.shouldRetry(listOf("HTTP 401: 429"), 0))
+        assertFalse(ForwardingQueuePolicy.shouldRetry(listOf("invalid token"), 0))
+        assertFalse(ForwardingQueuePolicy.shouldRetry(emptyList(), 0))
+        assertTrue(ForwardingQueuePolicy.shouldRetry(listOf("HTTP 503"), 2))
+    }
 }

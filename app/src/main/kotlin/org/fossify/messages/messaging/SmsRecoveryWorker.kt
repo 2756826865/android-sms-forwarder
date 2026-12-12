@@ -40,6 +40,7 @@ import org.fossify.messages.helpers.ShadowRepository
 import org.fossify.messages.helpers.refreshConversations
 import org.fossify.messages.helpers.refreshMessages
 import org.fossify.messages.helpers.stripInvisibleAndTrim
+import org.fossify.messages.services.BackgroundActivityStats
 import org.fossify.messages.services.IncomingSmsService
 
 /** Repairs SMS broadcasts delayed or suppressed by aggressive OEM background policies. */
@@ -70,7 +71,12 @@ class SmsRecoveryWorker(
         }.onFailure { Log.w(TAG, "forwarding proof migration deferred", it) }
         SmsIngressSpool(applicationContext).drain()
         SmsIngressReview(applicationContext).reconcile()
-        SmsAlertRecoveryWorker.enqueue(applicationContext)
+        // New alerts schedule their own retries. Only recover an existing backlog here.
+        val pendingAlerts = runCatching { SmsIngressAlerts(applicationContext).hasPending() }.getOrDefault(true)
+        BackgroundActivityStats.recoveryScanned(pendingAlerts)
+        if (pendingAlerts) {
+            SmsAlertRecoveryWorker.enqueue(applicationContext)
+        }
         runCatching { SmsIngressMaintenance(applicationContext).clean() }
         val drainStarted = android.os.SystemClock.elapsedRealtime()
         for (intent in journal.pending()) {
@@ -121,7 +127,7 @@ class SmsRecoveryWorker(
         // 排队记录只证明已登记，不能证明已送达；无法证明安全的旧任务会标记未知，等待用户核实。
         // 扫描开始时读一次即可：扫描中自己新产生的记录不需要在本次扫描内立刻可见（每行只处理一次）。
         val forwardedMessageIds by lazy { readForwardedMessageIds() }
-        val notifyForwardClaims by lazy { readNotificationForwardClaims() }
+        val notifyForwardClaims by lazy { readNotificationForwardClaims(forwardedWorkIds) }
         var repairedAny = false
         val threadIdsToSync = mutableSetOf<Long>()
         val requiredSmsIds = mutableMapOf<Long, MutableSet<Long>>()
@@ -181,7 +187,7 @@ class SmsRecoveryWorker(
                 }
                 if (pageIds.size > SCAN_PAGE_SIZE) exhausted = false
                 cursor.moveToPosition(-1)
-                val localIds = applicationContext.messagesDB.getExistingIds(pageIds).toSet()
+                val localIds = applicationContext.messagesDB.getExistingSmsIds(pageIds).toSet()
                 val localThreads = applicationContext.conversationsDB
                     .getExistingThreadIds(pageThreads.toList()).toSet()
                 ShadowRepository.incrementCounter(applicationContext, "RECOVERY_SCAN_STARTED")
@@ -284,17 +290,24 @@ class SmsRecoveryWorker(
                             ) {
                                 val rowDigest16 = IncomingSmsService.rawBodyDigest16(cleanBody)
                                 val rowHashStr = cleanBody.hashCode().toString()
-                                notifyForwardClaims.indexOfFirst { claim ->
-                                    kotlin.math.abs(claim.receivedAt - date) <= NOTIFY_CLAIM_WINDOW_MS &&
+                                val proof = SmsForwardingProof(applicationContext)
+                                val match = notifyForwardClaims.filter { claim ->
+                                    org.fossify.messages.services.sameSmsSource(
+                                        address, subscriptionId, claim.sender, claim.sim
+                                    ) && kotlin.math.abs(claim.receivedAt - date) <= NOTIFY_CLAIM_WINDOW_MS &&
                                         (claim.bodyDigest16 == rowDigest16 ||
-                                            (claim.legacyHashCode.isNotEmpty() && claim.legacyHashCode == rowHashStr))
-                                }
+                                            (claim.legacyHashCode.isNotEmpty() && claim.legacyHashCode == rowHashStr)) &&
+                                        !proof.hasAny("sms-paired-" + claim.rootWorkId)
+                                }.minByOrNull { kotlin.math.abs(it.receivedAt - date) }
+                                if (match == null) -1 else notifyForwardClaims.indexOf(match)
                             } else {
                                 -1
                             }
-                            val notifyAlreadyForwarded = matchedNotifyIndex >= 0
+                            val notifyAlreadyForwarded = matchedNotifyIndex >= 0 &&
+                                SmsForwardingProof(applicationContext).pairNotification(
+                                    notifyForwardClaims.removeAt(matchedNotifyIndex).rootWorkId, uniqueId
+                                )
                             if (notifyAlreadyForwarded) {
-                                notifyForwardClaims.removeAt(matchedNotifyIndex)
                                 ensureForwardingMarker(
                                     uniqueId = uniqueId,
                                     address = address,
@@ -302,7 +315,6 @@ class SmsRecoveryWorker(
                                     receivedAt = date,
                                     subscriptionId = subscriptionId,
                                 )
-                                runCatching { SmsForwardingProof(applicationContext).record(uniqueId) }
                             }
                             if (
                                 providerAlreadyForwarded ||
@@ -530,7 +542,7 @@ class SmsRecoveryWorker(
                     "recovery_conversation_not_saved"
                 }
                 check(requiredSmsIds[threadId].orEmpty().all {
-                    applicationContext.messagesDB.getMessageWithId(it)?.let { message ->
+                    applicationContext.messagesDB.getMessageWithKey(it, false)?.let { message ->
                         message.threadId == threadId && !message.isMMS
                     } == true
                 }) { "recovery_messages_not_saved" }
@@ -589,19 +601,21 @@ class SmsRecoveryWorker(
 
     private data class NotifyForwardClaim(
         val rootWorkId: String,
+        val sender: String,
+        val sim: Int,
         val bodyDigest16: String,
         val legacyHashCode: String,
         val receivedAt: Long,
     )
 
-    private fun readNotificationForwardClaims(): MutableList<NotifyForwardClaim> {
+    private fun readNotificationForwardClaims(forwardedWorkIds: Set<String>): MutableList<NotifyForwardClaim> {
         return runCatching {
             val digestRegex = Regex("^sms-notify-([0-9]+)-([a-f0-9]{16})-[0-9]+(?=-|$)")
             val legacyRegex = Regex("^sms-notify-([0-9]+)-(-?[0-9]+)-[0-9]+(?=-|$)")
             val seenRoots = HashSet<String>()
             val list = mutableListOf<NotifyForwardClaim>()
             for (record in ForwardingHistoryStore(applicationContext).records()) {
-                if (record.isTest) continue
+                if (record.isTest || record.workId !in forwardedWorkIds) continue
                 if (record.channel == "system") continue
                 if (record.status.lowercase() in setOf("skipped", "failed")) continue
                 val digestMatch = digestRegex.find(record.workId)
@@ -609,7 +623,7 @@ class SmsRecoveryWorker(
                     val root = digestMatch.value
                     if (seenRoots.add(root)) {
                         val ts = digestMatch.groupValues[1].toLongOrNull() ?: record.receivedAt
-                        list.add(NotifyForwardClaim(root, digestMatch.groupValues[2], "", ts))
+                        list.add(NotifyForwardClaim(root, record.sender, record.subscriptionId, digestMatch.groupValues[2], "", ts))
                     }
                     continue
                 }
@@ -618,7 +632,7 @@ class SmsRecoveryWorker(
                     val root = legacyMatch.value
                     if (seenRoots.add(root)) {
                         val ts = legacyMatch.groupValues[1].toLongOrNull() ?: record.receivedAt
-                        list.add(NotifyForwardClaim(root, "", legacyMatch.groupValues[2], ts))
+                        list.add(NotifyForwardClaim(root, record.sender, record.subscriptionId, "", legacyMatch.groupValues[2], ts))
                     }
                 }
             }
@@ -676,7 +690,7 @@ class SmsRecoveryWorker(
     companion object {
         private val scanMutex = Mutex()
         private const val PERIODIC_MINUTES = 15L
-        private const val NOTIFY_CLAIM_WINDOW_MS = 120_000L
+        private const val NOTIFY_CLAIM_WINDOW_MS = 8_000L
         private const val DRAIN_BUDGET_MS = 5000L
         private const val SCAN_PAGE_SIZE = 100
         private const val SCAN_BUDGET_MS = 15_000L

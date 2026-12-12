@@ -2,6 +2,31 @@ package org.fossify.messages.forwarding
 
 /** Read-only interpretation. Scheduling state is not proof of a provider accepting a message. */
 internal object ForwardingQueuePolicy {
+    private val httpStatus = Regex(
+        """(?:HTTP(?:/\d(?:\.\d)?)?\s+|状态码[:：\s]*|status(?:\s+code)?[:=\s]+|^)(\d{3})\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val quotaCode = Regex("""(?<!\d)(429|130101|45009|9499|11232)(?!\d)""")
+    private val quotaHints = listOf("too many", "frequency", "rate limit", "ratelimit", "limit exceeded",
+        "频繁", "频率", "限流", "超限")
+    private val permanentHints = listOf("令牌不正确", "令牌无效", "invalid token", "token invalid", "token expired",
+        "未配置", "配置不完整", "unauthorized", "invalid secret", "不正确", "不存在", "签名错误", "签名不匹配")
+
+    /** Called only for unambiguous failures with no successful, grouped or billable delivery. */
+    internal fun shouldRetry(details: List<String>, attempt: Int): Boolean {
+        var budget = 0
+        for (detail in details) {
+            val status = httpStatus.find(detail)?.groupValues?.get(1)
+            if (status in setOf("400", "401", "403", "404", "405", "422")) continue
+            if (quotaCode.containsMatchIn(detail) || quotaHints.any { detail.contains(it, ignoreCase = true) }) {
+                budget = 6
+                break
+            }
+            if (permanentHints.none { detail.contains(it, ignoreCase = true) }) budget = 3
+        }
+        return attempt < budget
+    }
+
     fun canUpdateSubmission(status: String, attempts: Int) = status == "queued" && attempts == 0
 
     fun canRetryAfterLookup(works: List<ForwardingWorkState>): Boolean =

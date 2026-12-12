@@ -6,6 +6,8 @@ import android.database.DatabaseErrorHandler
 import android.database.sqlite.SQLiteDatabase
 import java.io.File
 import java.util.UUID
+import org.fossify.messages.services.BackgroundActivityStats
+import org.fossify.messages.services.SmsKeepAliveService
 import org.fossify.messages.testing.ForwardingTestContext
 import org.junit.Assert.*
 import org.junit.Test
@@ -123,8 +125,16 @@ class SmsIngressDeliveryTest {
             )
         try {
             config.keepAliveServiceEnabled = true
-            org.fossify.messages.services.SmsKeepAliveService.ensureStarted(context)
-            awaitState { manager.activeNotifications.any { it.id == 19081 } }
+            val beforeStart = BackgroundActivityStats.current.value.serviceStarts
+            SmsKeepAliveService.ensureStarted(context)
+            awaitState {
+                BackgroundActivityStats.current.value.serviceStarts > beforeStart &&
+                    manager.activeNotifications.any { it.id == 19081 }
+            }
+            instrumentation.waitForIdleSync()
+            val beforeBurst = BackgroundActivityStats.current.value.reusedReceipts
+            repeat(10) { SmsKeepAliveService.onSmsReceived(context) }
+            assertEquals(beforeBurst + 10, BackgroundActivityStats.current.value.reusedReceipts)
             // The short-lived SMS service owns 19082. Migration must never cancel that ID.
             manager.createNotificationChannel(
                 android.app.NotificationChannel("migration-test", "test", 2)

@@ -33,6 +33,11 @@ import java.util.concurrent.ConcurrentHashMap
  */
 class NotificationForwardListenerService : NotificationListenerService() {
 
+    private fun acceptSms(config: NotificationForwardConfig, source: String) =
+        config.enabled && (config.saveSystemSms || config.forwardSystemSms) &&
+            source in config.targetPackageNames && !(config.skipSystemSmsWhenDefault &&
+            org.fossify.messages.helpers.DeviceCompatHelper.isDefaultSmsApp(applicationContext))
+
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         super.onNotificationPosted(sbn)
         sbn ?: return
@@ -44,8 +49,18 @@ class NotificationForwardListenerService : NotificationListenerService() {
         val notification = sbn.notification ?: return
 
         // 2. 过滤常驻与系统后台无意义通知（如音乐播放控制、下载进度、前台常驻服务、通知组汇总摘要）
+        val isSystemSmsPackage = NotificationForwardConfig.isSystemSmsPackage(applicationContext, packageName)
+        val config = NotificationForwardConfig(applicationContext)
+        if (!config.enabled) return
+        if (isSystemSmsPackage) {
+            if (!acceptSms(config, packageName)) return
+            SmsNotificationStats.POSTED.record()
+        } else if (packageName !in config.targetPackageNames && config.getRouteForPackage(packageName) == null) return
         val flags = notification.flags
-        if ((flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+        if ((flags and Notification.FLAG_GROUP_SUMMARY) != 0) {
+            if (isSystemSmsPackage) SmsNotificationStats.SUMMARY.record()
+            return
+        }
         val isOngoing = (flags and (
             Notification.FLAG_ONGOING_EVENT or
                 Notification.FLAG_FOREGROUND_SERVICE or
@@ -53,35 +68,16 @@ class NotificationForwardListenerService : NotificationListenerService() {
             )) != 0
         val isNonMessageCategory = notification.category in NON_MESSAGE_CATEGORIES
 
-        // 3. 提取通知文本（兼顾标准、BigTextStyle、MessagingStyle 最新单条与子文本）
+        // 3. 系统短信的结构化通知按消息处理，其他应用沿用单条提取。
         val extras = notification.extras ?: return
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)
             ?.toString().orEmpty().stripInvisibleAndTrim()
-        val text = extractCleanText(notification, extras)
-
-        // 通知必须具备有效正文内容，防止系统“信息”或即时通讯软件发出的无正文摘要/占位通知触发空消息或单个空格转发
-        if (text.isBlank()) return
-
         val now = System.currentTimeMillis()
-        cleanExpiredDeduplicationKeys(now)
 
-        val isSystemSmsPackage = NotificationForwardConfig.isSystemSmsPackage(applicationContext, packageName)
+
         if (isSystemSmsPackage && (isOngoing || isNonMessageCategory)) {
             return
         }
-
-        val extractedSender = extractNotificationSender(notification, title)
-        if (isSystemSmsPackage && extractedSender.isBlank() && isSystemSmsStatusText(text)) {
-            return
-        }
-
-        // 内容指纹防抖（5 秒内相同包名、标题和内容的通知只处理一次，且被抑制刷新不续期窗口）
-        val deduplicateKey = "$packageName|${extractedSender.ifBlank { title }}|$text"
-        val previous = recentDeduplicationMap[deduplicateKey]
-        if (previous != null && now - previous in 0 until DEDUPLICATE_WINDOW_MS) {
-            return
-        }
-        recentDeduplicationMap[deduplicateKey] = now
 
         val resolvedSubId = if (isSystemSmsPackage) {
             org.fossify.messages.messaging.ReceivingSubscriptionReader.resolveFromBundle(
@@ -92,11 +88,55 @@ class NotificationForwardListenerService : NotificationListenerService() {
             android.telephony.SubscriptionManager.INVALID_SUBSCRIPTION_ID
         }
 
-        val config = NotificationForwardConfig(applicationContext)
+        val style = if (isSystemSmsPackage) androidx.core.app.NotificationCompat.MessagingStyle
+            .extractMessagingStyleFromNotification(notification) else null
+        if (style != null && style.messages.isNotEmpty()) {
+            val self = style.user
+            val items = style.messages.map { message ->
+                val person = message.person
+                val name = person?.name?.toString().orEmpty().stripInvisibleAndTrim()
+                val outgoing = person == null || (self.key != null && self.key == person.key) ||
+                    (name.isNotBlank() && name == self.name?.toString()?.stripInvisibleAndTrim())
+                val phone = person?.uri?.takeIf { it.startsWith("tel:", true) }?.drop(4)?.trim()
+                val sender = phone.orEmpty().ifBlank { name }.takeUnless { it in GENERIC_SMS_TITLES }.orEmpty()
+                SmsNotice(sender, message.text?.toString().orEmpty().stripInvisibleAndTrim(), message.timestamp, outgoing)
+            }
+            val batch = freshSmsBatch(items, sbn.postTime, now, STALE_SMS_NOTIFICATION_MAX_AGE_MS)
+            if (batch.isEmpty() && items.all { it.body.isBlank() }) SmsNotificationStats.EMPTY.record()
+            if (batch.size < items.size) SmsNotificationStats.FILTERED_BATCH.record()
+            batch.forEach {
+                handleMessage(sbn, config, title, it.body, it.sender, true, isOngoing, resolvedSubId, now, it.timestamp)
+            }
+            return
+        }
+        handleMessage(sbn, config, title, extractCleanText(notification, extras),
+            extractNotificationSender(notification, title), isSystemSmsPackage, isOngoing, resolvedSubId, now)
+    }
 
-        // 4. 关键修复：系统短信通知本地入库 + 标准短信规则/通道零延迟秒发兜底
-        // 即使未开启第三方应用通知转发（config.enabled == false），只要被厂商夺回默认角色或屏蔽了短信广播，
-        // 且用户未在目标应用白名单中主动取消勾选该系统短信包名，即 0ms 写入本地会话并走标准短信转发管线。
+    private fun handleMessage(
+        sbn: StatusBarNotification, config: NotificationForwardConfig, title: String, text: String,
+        extractedSender: String, isSystemSmsPackage: Boolean, isOngoing: Boolean, resolvedSubId: Int,
+        now: Long, timestamp: Long? = null,
+    ) {
+        val packageName = sbn.packageName.orEmpty()
+        val notification = sbn.notification
+        // 通知必须具备有效正文内容，防止系统“信息”或即时通讯软件发出的无正文摘要/占位通知触发空消息或单个空格转发
+        if (text.isBlank()) {
+            if (isSystemSmsPackage) SmsNotificationStats.EMPTY.record()
+            return
+        }
+
+        if (isSystemSmsPackage && extractedSender.isBlank() && isSystemSmsStatusText(text)) {
+            return
+        }
+
+        // 内容指纹防抖（5 秒内相同包名、标题和内容的通知只处理一次，且被抑制刷新不续期窗口）
+        val window = if (timestamp == null) DEDUPLICATE_WINDOW_MS else STALE_SMS_NOTIFICATION_MAX_AGE_MS
+        val deduplicateKey = IncomingSmsService.rawBodyDigest16("$resolvedSubId|$timestamp|$packageName|${extractedSender.ifBlank { title }}|$text")
+        if (!recentDeduplicationMap.claim(deduplicateKey, now, window)) {
+            if (isSystemSmsPackage) SmsNotificationStats.DUPLICATE.record()
+            return
+        }
         if (isSystemSmsPackage) {
             val senderCandidate = extractedSender
                 .ifBlank { org.fossify.messages.helpers.YellowPageHelper.extractSignature(text).orEmpty() }
@@ -105,34 +145,61 @@ class NotificationForwardListenerService : NotificationListenerService() {
             val postTime = sbn.postTime.takeIf { it > 0L } ?: now
             val eventTime = maxOf(postTime, notification.`when`)
             val isStaleStatusBarReplay = eventTime > 0L && now - eventTime > STALE_SMS_NOTIFICATION_MAX_AGE_MS
-            val allowSystemSmsForward = packageName in config.targetPackageNames
-            val skipForwardBecauseDefault = config.skipSystemSmsWhenDefault &&
-                org.fossify.messages.helpers.DeviceCompatHelper.isDefaultSmsApp(appContext)
             fallbackExecutor.execute {
-                val localResult = runCatching {
+                if (!acceptSms(config, packageName)) return@execute
+                // The single-thread executor serializes refreshes, including after a process restart.
+                val completed = if (timestamp != null) {
+                    appContext.getSharedPreferences("sms_notice_receipts", android.content.Context.MODE_PRIVATE)
+                } else null
+                val expiresAt = completed?.getLong(deduplicateKey, 0L) ?: 0L
+                if (expiresAt > now) {
+                    SmsNotificationStats.DUPLICATE.record()
+                    return@execute
+                }
+                val save = config.saveSystemSms
+                val localResult = if (!save) null else runCatching {
                     IncomingSmsService.ensureLocalFallbackSmsPersisted(
                         context = appContext,
                         rawSender = senderCandidate,
                         body = text,
-                        receivedAt = if (isStaleStatusBarReplay) postTime else now,
-                        subscriptionId = resolvedSubId
+                        receivedAt = timestamp ?: (if (isStaleStatusBarReplay) postTime else now),
+                        subscriptionId = resolvedSubId,
+                        structured = timestamp != null
                     )
                 }.onFailure { Log.w(TAG, "notification local fallback failed: ${it.javaClass.simpleName}") }
                     .getOrNull()
 
-                if (allowSystemSmsForward && !skipForwardBecauseDefault && !isStaleStatusBarReplay) {
-                    runCatching {
+                if (save) when (localResult?.write) {
+                    LocalWrite.INSERTED -> SmsNotificationStats.INSERTED
+                    LocalWrite.EXISTING -> SmsNotificationStats.EXISTING
+                    else -> SmsNotificationStats.WRITE_FAILED
+                }.record()
+                val shouldForward = !isStaleStatusBarReplay && config.forwardSystemSms && acceptSms(config, packageName)
+                var handled = false
+                if (shouldForward) {
+                    SmsNotificationStats.FORWARD_CHECK.record()
+                    handled = runCatching {
                         IncomingSmsService.forwardFromNotificationFallback(
                             context = appContext,
                             rawSender = localResult?.resolvedAddress?.ifBlank { senderCandidate } ?: senderCandidate,
                             body = text,
-                            receivedAt = now,
+                            receivedAt = timestamp ?: now,
                             subscriptionId = localResult?.subscriptionId?.takeIf { it >= 0 } ?: resolvedSubId,
                             dedupeNowMs = now,
                             providerMessageId = localResult?.providerMessageId ?: -1L,
                             threadId = localResult?.threadId ?: 0L,
                         )
-                    }.onFailure { Log.w(TAG, "notification sms forward fallback failed: ${it.javaClass.simpleName}") }
+                    }.onFailure { Log.w(TAG, "notification sms forward fallback failed: ${it.javaClass.simpleName}") }.getOrDefault(false)
+                }
+                if (completed != null && (handled || localResult?.write == LocalWrite.INSERTED ||
+                        localResult?.write == LocalWrite.EXISTING)) {
+                    val edit = completed.edit()
+                    val entries = completed.all
+                    if (entries.size >= 512) {
+                        entries.entries.sortedBy { it.value as? Long ?: 0L }.take(entries.size - 480)
+                            .forEach { edit.remove(it.key) }
+                    }
+                    edit.putLong(deduplicateKey, now + window).apply()
                 }
             }
             return
@@ -392,7 +459,7 @@ class NotificationForwardListenerService : NotificationListenerService() {
             if (text.contains("【") || text.contains("】") || text.contains("验证码")) return false
             return SYSTEM_SMS_STATUS_PATTERNS.any { text.contains(it) }
         }
-        private val recentDeduplicationMap = ConcurrentHashMap<String, Long>()
+        private val recentDeduplicationMap = NoticeWindow()
         private val appNameCache = ConcurrentHashMap<String, String>()
         private val notifySeq = java.util.concurrent.atomic.AtomicLong(0L)
         private val fallbackExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
@@ -406,21 +473,6 @@ class NotificationForwardListenerService : NotificationListenerService() {
 
         fun wasRecentlyHandledBySmsBroadcast(body: String, now: Long): Boolean {
             return IncomingSmsService.wasRecentlyHandledByBroadcast(body, now)
-        }
-
-        private fun cleanExpiredDeduplicationKeys(currentTime: Long) {
-            if (recentDeduplicationMap.size > 200) {
-                val iterator = recentDeduplicationMap.entries.iterator()
-                while (iterator.hasNext()) {
-                    val entry = iterator.next()
-                    if (currentTime - entry.value > DEDUPLICATE_WINDOW_MS) {
-                        iterator.remove()
-                    }
-                }
-                if (recentDeduplicationMap.size > 500) {
-                    recentDeduplicationMap.clear()
-                }
-            }
         }
 
         /**

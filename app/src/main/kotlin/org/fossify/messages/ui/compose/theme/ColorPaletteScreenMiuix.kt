@@ -8,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -30,6 +31,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -45,7 +47,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import org.fossify.messages.R
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -94,6 +98,7 @@ internal fun AestheticAppearanceScreen(
             ),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            item(key = "personalization") { PersonalizationPanel() }
             // 1. 全宽实时美学预览卡
             item(key = "live_preview") {
                 Surface(
@@ -442,43 +447,29 @@ internal fun AestheticAppearanceScreen(
 
             // 4. 界面排版风格与导航底栏
             item(key = "layout_and_dock_section") {
-                ThemeSectionCard(title = "排版风格与底部导航栏", cardBg = cardBg, outline = outline, primaryText = primaryText) {
-                    Text(
-                        text = "设置页排版组件风格",
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = secondaryText
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        listOf(
-                            false to "✨ 圆润分组 (Miuix)",
-                            true to "🎨 现代卡片 (Material)"
-                        ).forEach { (isMaterial, label) ->
-                            val selected = uiState.material == isMaterial
-                            Surface(
-                                onClick = { update(uiState.copy(material = isMaterial)) },
-                                shape = RoundedCornerShape(14.dp),
-                                color = if (selected) primary.copy(alpha = if (isDark) 0.22f else 0.12f) else colors.background,
-                                border = BorderStroke(1.dp, if (selected) primary else outline),
-                                modifier = Modifier.weight(1f).height(40.dp)
-                            ) {
-                                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize().padding(horizontal = 6.dp)) {
-                                    Text(
-                                        text = label,
-                                        fontSize = 12.sp,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (selected) primary else secondaryText,
-                                        maxLines = 1,
-                                        softWrap = false
-                                    )
-                                }
+                ThemeSectionCard(
+                    title = stringResource(R.string.dashboard_layout_title),
+                    cardBg = cardBg,
+                    outline = outline,
+                    primaryText = primaryText,
+                ) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        DashboardLayout.entries.forEach { layout ->
+                            val label = when (layout) {
+                                DashboardLayout.AUTO -> R.string.dashboard_layout_auto
+                                DashboardLayout.GRID -> R.string.dashboard_layout_grid
+                                DashboardLayout.COMPACT -> R.string.dashboard_layout_compact
                             }
+                            FilterChip(
+                                selected = uiState.dashboardLayout == layout,
+                                onClick = { update(uiState.copy(dashboardLayout = layout)) },
+                                label = { Text(stringResource(label)) },
+                            )
                         }
                     }
-
+                }
+                Spacer(Modifier.height(12.dp))
+                ThemeSectionCard(title = "排版风格与底部导航栏", cardBg = cardBg, outline = outline, primaryText = primaryText) {
                     ThemeToggleRow(
                         title = "悬浮胶囊导航底栏",
                         subtitle = "底部采用轻盈圆角悬浮胶囊栏替代传统通栏",

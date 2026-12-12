@@ -20,6 +20,7 @@ class DingTalkStreamClient(
     private val onCommand: (DingTalkRemoteCommand) -> Unit,
     private val onStatus: (String) -> Unit,
     private val onWhitelistRequest: (DingTalkWhitelistRequest) -> Unit,
+    isOffline: () -> Boolean = { false },
 ) {
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -28,7 +29,7 @@ class DingTalkStreamClient(
         .build()
     private var webSocket: WebSocket? = null
     private val connectionGeneration = java.util.concurrent.atomic.AtomicLong()
-    private val networkWakeup = ReconnectWakeup()
+    private val networkWakeup = ReconnectWakeup(isOffline)
     private val running = AtomicBoolean(false)
 
     fun start() {

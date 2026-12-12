@@ -101,30 +101,17 @@ fun GatewayTheme(
     val state = androidx.compose.runtime.remember(prefs) {
         val migratedV2 = prefs.getBoolean("aesthetic_v2_migrated", false)
         val rawKeyColor = prefs.getInt("key_color", DEFAULT_AESTHETIC_KEY_COLOR)
-        val initialKeyColor = if (!migratedV2 && (rawKeyColor == 0 || rawKeyColor == 0xFF009688.toInt())) {
+        if (!migratedV2 && (rawKeyColor == 0 || rawKeyColor == 0xFF009688.toInt())) {
             prefs.edit()
                 .putInt("key_color", DEFAULT_AESTHETIC_KEY_COLOR)
                 .putInt("accent", 0)
                 .putBoolean("aesthetic_v2_migrated", true)
                 .apply()
-            DEFAULT_AESTHETIC_KEY_COLOR
-        } else {
-            if (!migratedV2) prefs.edit().putBoolean("aesthetic_v2_migrated", true).apply()
-            rawKeyColor
+        } else if (!migratedV2) {
+            prefs.edit().putBoolean("aesthetic_v2_migrated", true).apply()
         }
         androidx.compose.runtime.mutableStateOf(
-            Appearance(
-                mode = prefs.getInt("mode", 0),
-                dynamic = prefs.getBoolean("dynamic", false),
-                accent = prefs.getInt("accent", 0),
-                amoled = prefs.getBoolean("amoled", false),
-                blur = prefs.getBoolean("blur", false),
-                keyColor = initialKeyColor,
-                palette = prefs.getString("palette", "TonalSpot") ?: "TonalSpot",
-                spec2025 = prefs.getBoolean("spec2025", true),
-                floating = prefs.getBoolean("floating", true),
-                material = prefs.getBoolean("material", false),
-            )
+            loadAppearanceFromPrefs(context)
         )
     }
     val settings = state.value
@@ -158,11 +145,19 @@ fun GatewayTheme(
         LocalAppearance provides settings,
         LocalGatewayDark provides dark,
         LocalSetAppearance provides { next ->
+            val previous = state.value
             state.value = next
             prefs.edit().putInt("mode", next.mode).putBoolean("dynamic", next.dynamic)
                 .putInt("accent", next.accent).putBoolean("amoled", next.amoled).putBoolean("blur", next.blur).putInt("key_color", next.keyColor)
                 .putString("palette", next.palette).putBoolean("spec2025", next.spec2025).putBoolean("floating", next.floating)
+                .putBoolean("coui", next.coui).putBoolean("show_badge", next.showBadge)
+                .putString("card_order", next.cardOrder.joinToString(",") { it.name })
+                .putLong("wallpaper_revision", next.wallpaper).putInt("wallpaper_opacity", next.wallpaperOpacity)
+                .putString("font", next.font).putLong("font_revision", next.fontRevision)
+                .putString("dashboard_layout", next.dashboardLayout.name)
                 .putBoolean("material", next.material).putBoolean("aesthetic_v2_migrated", true).apply()
+            if (previous.wallpaper != 0L && next.wallpaper == 0L) GatewayAsset.WALLPAPER.file(context).delete()
+            if (previous.fontRevision != 0L && next.fontRevision == 0L) GatewayAsset.FONT.file(context).delete()
         }
     ) {
         top.yukonga.miuix.kmp.theme.MiuixTheme(
@@ -180,7 +175,7 @@ fun GatewayTheme(
             val neutralPage = if (dark) {
                 if (settings.amoled) Color.Black else Color(0xFF0F1216)
             } else {
-                Color(0xFFF4F6FA)
+                if (settings.coui) Color(0xFFF0F1F3) else Color(0xFFF4F6FA)
             }
             val neutralCard = if (dark) {
                 if (settings.amoled) Color(0xFF12151A) else Color(0xFF181C22)
@@ -211,7 +206,7 @@ fun GatewayTheme(
                 onSurfaceContainer = neutralText
             )
             top.yukonga.miuix.kmp.theme.MiuixTheme(colors = miuix) {
-            MaterialTheme(colorScheme = colorScheme.copy(
+            MaterialTheme(typography = gatewayTypography(settings), colorScheme = colorScheme.copy(
                 primary = resolvedPrimary,
                 primaryContainer = resolvedContainer,
                 secondary = resolvedPrimary,

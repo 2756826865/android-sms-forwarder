@@ -11,6 +11,13 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.platform.LocalDensity
+import org.fossify.messages.ui.compose.theme.DashboardLayout
+import org.fossify.messages.ui.compose.theme.DashboardCard
+import org.fossify.messages.ui.compose.theme.LocalAppearance
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -23,6 +30,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.lazy.LazyItemScope
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -110,7 +118,7 @@ fun DashboardScreen(
     }
 
     Scaffold(
-        containerColor = pageBgColor
+        containerColor = if (org.fossify.messages.ui.compose.theme.LocalAppearance.current.wallpaper != 0L) androidx.compose.ui.graphics.Color.Transparent else pageBgColor
     ) { innerPadding ->
         Column(
             modifier = Modifier
@@ -285,6 +293,7 @@ fun DashboardContent(
         else -> "⚠️ 多项配置需要检查 · 请查看下面提示"
     }
 
+    val appearance = LocalAppearance.current
     LazyColumn(
         modifier = modifier,
         contentPadding = PaddingValues(
@@ -338,8 +347,7 @@ fun DashboardContent(
             }
         }
 
-        // 1. 网关运行节点与动态健康评分
-        item {
+        val healthCard: @Composable LazyItemScope.() -> Unit = {
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = androidx.compose.material3.MaterialTheme.colorScheme.surface,
@@ -366,7 +374,7 @@ fun DashboardContent(
                         val badgeColor = if (isOnline) GatewayGreen else GatewayOrange
                         val badgeText = if (isOnline) "● 运行正常" else "● 状态受限"
 
-                        Surface(
+                        if (appearance.showBadge) Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = badgeBg
                         ) {
@@ -449,8 +457,9 @@ fun DashboardContent(
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    // 3 个状态横向标签 (等宽分布，点击可跳转对应系统设置)
-                    Row(
+                    FlowRow(
+                        maxItemsInEachRow = if (LocalDensity.current.fontScale > 1.25f) 1 else 3,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
@@ -519,8 +528,7 @@ fun DashboardContent(
             }
         }
 
-        // 2. 今日短信收发水压
-        item {
+        val metricsCard: @Composable LazyItemScope.() -> Unit = {
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = androidx.compose.material3.MaterialTheme.colorScheme.surface,
@@ -557,50 +565,41 @@ fun DashboardContent(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(modifier = Modifier.height(10.dp))
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        StatMetricColumn(
-                            title = "收件(全部)",
-                            value = stats.todayReceivedCount.takeIf { it >= 0 }?.toString() ?: "未知",
-                            icon = "📩",
-                            color = GatewayBlue,
-                            selected = historyFilter == "ALL",
-                            onClick = { historyFilter = "ALL" },
-                            modifier = Modifier.weight(1f)
-                        )
-                        StatMetricColumn(
-                            title = "成功",
-                            value = stats.todayForwardSuccessCount.takeIf { it >= 0 }?.toString() ?: "未知",
-                            icon = "✅",
-                            color = GatewayGreen,
-                            selected = historyFilter == "SUCCESS",
-                            onClick = { historyFilter = if (historyFilter == "SUCCESS") "ALL" else "SUCCESS" },
-                            modifier = Modifier.weight(1f)
-                        )
-                        StatMetricColumn(
-                            title = "队列",
-                            value = stats.todayForwardPendingCount.takeIf { it >= 0 }?.toString() ?: "未知",
-                            icon = "📦",
-                            color = GatewayBlue,
-                            selected = historyFilter == "PENDING",
-                            onClick = { historyFilter = if (historyFilter == "PENDING") "ALL" else "PENDING" },
-                            modifier = Modifier.weight(1f)
-                        )
-                        StatMetricColumn(
-                            title = "失败",
-                            value = stats.todayForwardFailedCount.takeIf { it >= 0 }?.toString() ?: "未知",
-                            icon = "⚠️",
-                            color = GatewayRed,
-                            selected = historyFilter == "FAILED",
-                            onClick = { historyFilter = if (historyFilter == "FAILED") "ALL" else "FAILED" },
-                            modifier = Modifier.weight(1f)
-                        )
+                    val layout = appearance.dashboardLayout
+                    val metrics = listOf(
+                        DashboardMetric("ALL", "收件(全部)", stats.todayReceivedCount, "📩", GatewayBlue),
+                        DashboardMetric("SUCCESS", "成功", stats.todayForwardSuccessCount, "✅", GatewayGreen),
+                        DashboardMetric("PENDING", "队列", stats.todayForwardPendingCount, "📦", GatewayBlue),
+                        DashboardMetric("FAILED", "失败", stats.todayForwardFailedCount, "⚠️", GatewayRed),
+                    )
+                    BoxWithConstraints(Modifier.fillMaxWidth()) {
+                        val columns = layout.columns(maxWidth.value, LocalDensity.current.fontScale, metrics.maxOf { it.value.length })
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            maxItemsInEachRow = columns,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            metrics.forEach { metric ->
+                                val selected = historyFilter == metric.filter
+                                StatMetricColumn(
+                                    title = metric.title,
+                                    value = metric.value,
+                                    icon = metric.icon,
+                                    color = metric.color,
+                                    compact = layout == DashboardLayout.COMPACT,
+                                    selected = selected,
+                                    onClick = { historyFilter = if (selected) "ALL" else metric.filter },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // 5. 最新发送与转发记录
-        item {
+        val historyCard: @Composable LazyItemScope.() -> Unit = {
             val filteredRecords = remember(stats.recentHistoryRecords, historyFilter) {
                 when (historyFilter) {
                     "SUCCESS" -> stats.recentHistoryRecords.filter { it.status == "success" }
@@ -818,6 +817,15 @@ fun DashboardContent(
             }
         }
 
+        appearance.cardOrder.forEach { card ->
+            val render = when (card) {
+                DashboardCard.HEALTH -> healthCard
+                DashboardCard.METRICS -> metricsCard
+                DashboardCard.HISTORY -> historyCard
+            }
+            item(key = card.name, content = render)
+        }
+
         item {
             Spacer(modifier = Modifier.height(16.dp))
         }
@@ -914,11 +922,11 @@ private fun StatusChipItem(
         onClick = onClick,
         shape = RoundedCornerShape(12.dp),
         color = bg,
-        modifier = modifier.height(34.dp)
+        modifier = modifier.heightIn(min = 48.dp)
     ) {
         Row(
             modifier = Modifier
-                .fillMaxSize()
+                .fillMaxWidth()
                 .padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center
@@ -930,12 +938,21 @@ private fun StatusChipItem(
                 fontSize = 10.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = textColor,
-                maxLines = 1,
-                softWrap = false,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
         }
     }
+}
+
+private class DashboardMetric(
+    val filter: String,
+    val title: String,
+    count: Int,
+    val icon: String,
+    val color: Color,
+) {
+    val value = if (count >= 0) count.toString() else "未知"
 }
 
 @Composable
@@ -944,6 +961,7 @@ private fun StatMetricColumn(
     value: String,
     icon: String,
     color: Color,
+    compact: Boolean,
     selected: Boolean = false,
     onClick: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -966,27 +984,28 @@ private fun StatMetricColumn(
                 fontSize = 11.sp,
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
                 color = if (selected) color else if (isDark) Color(0xFF9CA3AF) else TextSecondary,
-                maxLines = 1,
-                softWrap = false,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = value,
-                fontSize = 23.sp,
+                fontSize = if (compact) 18.sp else 23.sp,
                 fontWeight = FontWeight.Bold,
                 color = color,
                 maxLines = 1,
                 softWrap = false
             )
-            Spacer(modifier = Modifier.height(4.dp))
-            Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = color.copy(alpha = if (isDark) 0.2f else 0.12f),
-                modifier = Modifier.size(30.dp)
-            ) {
-                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                    Text(text = icon, fontSize = 13.sp)
+            if (!compact) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = color.copy(alpha = if (isDark) 0.2f else 0.12f),
+                    modifier = Modifier.size(30.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                        Text(text = icon, fontSize = 13.sp)
+                    }
                 }
             }
         }

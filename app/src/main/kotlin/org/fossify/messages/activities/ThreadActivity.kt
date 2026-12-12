@@ -145,6 +145,7 @@ import org.fossify.messages.extensions.isGifMimeType
 import org.fossify.messages.extensions.isImageMimeType
 import org.fossify.messages.extensions.launchConversationDetails
 import org.fossify.messages.extensions.getMessagesDB
+import org.fossify.messages.services.matchesLocalSms
 import org.fossify.messages.extensions.markMessageRead
 import org.fossify.messages.extensions.markThreadMessagesRead
 import org.fossify.messages.extensions.moveConversationToRecycleBin
@@ -622,18 +623,8 @@ class ThreadActivity : SimpleActivity() {
                 val reconciledReals = mutableListOf<Message>()
                 val remainingCached = messages.filter { cached ->
                     if (cached.id < synBase) return@filter true
-                    val cachedClean = cached.body.stripInvisibleAndTrim()
-                    val matchedReal = realProviderMsgs.firstOrNull { real ->
-                        kotlin.math.abs(real.date - cached.date) <= 120 &&
-                            real.body.stripInvisibleAndTrim() == cachedClean
-                    }
-                    if (matchedReal != null) {
-                        reconciledReals.add(matchedReal)
-                        runCatching {
-                            messagesDB.insertOrIgnore(matchedReal)
-                            messagesDB.deleteByKey(cached.id, cached.isMMS)
-                        }
-                    }
+                    val matchedReal = reconcileLocalSms(cached, realProviderMsgs, synBase)
+                    if (matchedReal != null) reconciledReals.add(matchedReal)
                     matchedReal == null
                 }
                 if (reconciledReals.isNotEmpty() && threadId in 1L until synThreadBase) {
@@ -2339,18 +2330,8 @@ class ThreadActivity : SimpleActivity() {
                 .filter { it.id >= synBase && !it.isScheduled }
                 .distinctBy { it.id }
                 .filter { syn ->
-                    val synClean = syn.body.stripInvisibleAndTrim()
-                    val matchedReal = realMsgs.firstOrNull { real ->
-                        kotlin.math.abs(real.date - syn.date) <= 120 &&
-                            real.body.stripInvisibleAndTrim() == synClean
-                    }
-                    if (matchedReal != null) {
-                        reconciledRealIds.add(matchedReal.id)
-                        runCatching {
-                            messagesDB.insertOrIgnore(matchedReal)
-                            messagesDB.deleteByKey(syn.id, syn.isMMS)
-                        }
-                    }
+                    val matchedReal = reconcileLocalSms(syn, realMsgs, synBase)
+                    if (matchedReal != null) reconciledRealIds.add(matchedReal.id)
                     matchedReal == null
                 }
 
@@ -2382,6 +2363,24 @@ class ThreadActivity : SimpleActivity() {
                 setupSIMSelector()
             }
         }
+    }
+
+    private fun reconcileLocalSms(local: Message, provider: List<Message>, base: Long): Message? {
+        val real = provider.singleOrNull { local.matchesLocalSms(it) } ?: return null
+        var paired = false
+        return runCatching {
+            getMessagesDB().runInTransaction {
+                if (messagesDB.getMessageWithKey(real.id, false) != null) return@runInTransaction
+                val candidate = messagesDB.getSyntheticMessagesBetween(base, real.date - 2, real.date + 2)
+                    .singleOrNull { real.matchesLocalSms(it) }
+                if (candidate?.id == local.id) {
+                    if (messagesDB.insertOrIgnore(real) == -1L) return@runInTransaction
+                    messagesDB.deleteByKey(local.id, false)
+                    paired = true
+                }
+            }
+            real.takeIf { paired }
+        }.getOrNull()
     }
 
     private fun isMmsMessage(text: String): Boolean {
