@@ -11,6 +11,7 @@ import org.fossify.messages.models.OutboxTaskContext
 import org.fossify.messages.models.OutboxTaskEntity
 import org.fossify.messages.models.OutboxTaskState
 import org.fossify.messages.models.OutboxTaskType
+import org.fossify.messages.recovery.RecoveryEngine
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -131,7 +132,7 @@ class OutboxDispatcherTest {
     }
 
     @Test
-    fun testLockExpiredTaskCanBeReclaimed() = runBlocking {
+    fun testExpiredNonBillableTaskRequiresRecoveryBeforeReclaim() = runBlocking {
         val taskId = OutboxRepository.createTask(
             context,
             OutboxTaskContext(
@@ -151,12 +152,41 @@ class OutboxDispatcherTest {
         )
         dao.update(expiredTask)
 
-        // New worker attempts to claim expired task -> must succeed
+        // An expired lock is not evidence that the first send did not happen.
+        assertFalse(OutboxRepository.claimTask(context, taskId, "early-worker", 30_000L))
+        assertEquals("crashed-worker-old", dao.findById(taskId)?.lockedBy)
+        RecoveryEngine.runRecoveryScan(context)
+        assertEquals(OutboxTaskState.PENDING.name, dao.findById(taskId)?.state)
+        assertNull(dao.findById(taskId)?.lockedBy)
+
         val reclaimed = OutboxRepository.claimTask(context, taskId, workerId = "new-alive-worker", lockDurationMs = 30_000L)
         assertTrue(reclaimed)
 
         val current = dao.findById(taskId)
         assertEquals("new-alive-worker", current?.lockedBy)
         assertEquals(OutboxTaskState.RUNNING.name, current?.state)
+    }
+    @Test
+    fun testExpiredBillableTaskIsNotReclaimed() = runBlocking {
+        val id = "qa-billable-${UUID.randomUUID()}"
+        val now = System.currentTimeMillis()
+        val dao = context.getMessagesDB().OutboxTaskDao()
+        dao.insert(OutboxTaskEntity(
+            taskId = id,
+            taskType = OutboxTaskType.SEND_SMS,
+            sourceType = OutboxSourceType.BULK_SEND,
+            sourceId = id,
+            payloadHmac = "synthetic",
+            state = OutboxTaskState.RUNNING.name,
+            lockedBy = "prior-worker",
+            lockExpiresAt = now - 10_000L,
+            createdAt = now,
+            updatedAt = now,
+        ))
+        RecoveryEngine.runRecoveryScan(context)
+        val recovered = dao.findById(id)
+        assertEquals(OutboxTaskState.FAILED.name, recovered?.state)
+        assertEquals("LockExpiredOutcomeUnknown", recovered?.lastErrorClass)
+        assertFalse(OutboxRepository.claimTask(context, id, "next-worker", 30_000L))
     }
 }

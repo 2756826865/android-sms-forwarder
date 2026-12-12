@@ -6,6 +6,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.runBlocking
 import org.fossify.messages.extensions.getMessagesDB
 import org.fossify.messages.models.ForwardingShadowDelivery
+import org.fossify.messages.forwarding.ForwardingHistoryStore
 import org.fossify.messages.models.OutboxTaskEntity
 import org.fossify.messages.models.OutboxTaskState
 import org.fossify.messages.models.OutboxTaskType
@@ -104,7 +105,10 @@ class UIArchitectureTest {
         )
         context.getMessagesDB().OutboxTaskDao().insert(outboxTask)
 
-        // 3. Insert a ForwardingDelivery in DELIVERED state
+        val baseline = getDashboardStatsUseCase().todayForwardSuccessCount
+        assertTrue(baseline >= 0)
+
+        // Shadow observations are not actual forwarding results.
         val delivery = ForwardingShadowDelivery(
             deliveryId = deliveryId,
             operationId = "op-shadow",
@@ -115,11 +119,18 @@ class UIArchitectureTest {
         )
         context.getMessagesDB().ShadowDaos().insertDelivery(delivery)
 
-        // 4. Query via UseCase
+        assertEquals(baseline, getDashboardStatsUseCase().todayForwardSuccessCount)
+        val history = ForwardingHistoryStore(context)
+        val synthetic = history.registerQueued("qa-test-$deliveryId", "qa", "example", "test", now, -1, isTest = true)
+        history.markSuccess(synthetic, "Synthetic test; no send")
+        assertEquals(baseline, getDashboardStatsUseCase().todayForwardSuccessCount)
+        val actual = history.registerQueued("qa-real-$deliveryId", "qa", "example", "test", now, -1, isTest = false)
+        history.markSuccess(actual, "Emulated provider acceptance; no send")
+
         val stats = getDashboardStatsUseCase()
         assertTrue(stats.todaySentCount >= 1)
         assertTrue(stats.pendingOutboxCount >= 1)
-        assertTrue(stats.todayForwardSuccessCount >= 1)
+        assertEquals(baseline + 1, stats.todayForwardSuccessCount)
     }
 
     @Test
