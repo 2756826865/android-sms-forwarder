@@ -55,7 +55,7 @@ class BulkSendWorker(
             val number = numbers[index]
             // Advance checkpoint BEFORE carrier submission so an OS kill mid-flight never re-bills
             // the in-flight recipient on restart (fail-safe against duplicate carrier charges).
-            persistProgress(batchFile, body, subId, numbers, nextIndex = index + 1, failedCount = failedCount)
+            persistProgress(batchFile, body, subId, numbers, nextIndex = index + 1, failedCount = failedCount + 1)
             try {
                 applicationContext.sendMessageCompat(
                     text = body,
@@ -69,9 +69,9 @@ class BulkSendWorker(
                 throw e
             } catch (e: Exception) {
                 failedCount++
-                persistProgress(batchFile, body, subId, numbers, nextIndex = index + 1, failedCount = failedCount)
                 Log.e(TAG, "Bulk send submission failed for recipient index $index: ${e.javaClass.simpleName}")
             }
+            persistProgress(batchFile, body, subId, numbers, nextIndex = index + 1, failedCount = failedCount)
             if (index < numbers.lastIndex) {
                 delay(applicationContext.config.bulkSendDelaySeconds * 1_000L)
             }
@@ -90,7 +90,7 @@ class BulkSendWorker(
         failedCount: Int,
     ) {
         if (file == null) return
-        runCatching {
+        run {
             val tmp = File(file.parentFile, "${file.name}.tmp")
             val json = JSONObject()
                 .put("body", body)
@@ -100,8 +100,8 @@ class BulkSendWorker(
                 .put("failedCount", failedCount)
             tmp.writeText(json.toString(), Charsets.UTF_8)
             if (!tmp.renameTo(file)) {
-                file.writeText(json.toString(), Charsets.UTF_8)
                 tmp.delete()
+                throw java.io.IOException("Could not persist bulk SMS checkpoint")
             }
         }
     }

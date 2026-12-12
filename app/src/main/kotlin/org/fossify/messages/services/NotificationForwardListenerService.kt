@@ -95,8 +95,12 @@ class NotificationForwardListenerService : NotificationListenerService() {
             val items = style.messages.map { message ->
                 val person = message.person
                 val name = person?.name?.toString().orEmpty().stripInvisibleAndTrim()
-                val outgoing = person == null || (self.key != null && self.key == person.key) ||
-                    (name.isNotBlank() && name == self.name?.toString()?.stripInvisibleAndTrim())
+                val outgoing = when {
+                    person == null -> true
+                    self.key != null && person.key != null -> self.key == person.key
+                    self.uri != null && person.uri != null -> self.uri == person.uri
+                    else -> name.isNotBlank() && name == self.name?.toString()?.stripInvisibleAndTrim()
+                }
                 val phone = person?.uri?.takeIf { it.startsWith("tel:", true) }?.drop(4)?.trim()
                 val sender = phone.orEmpty().ifBlank { name }.takeUnless { it in GENERIC_SMS_TITLES }.orEmpty()
                 SmsNotice(sender, message.text?.toString().orEmpty().stripInvisibleAndTrim(), message.timestamp, outgoing)
@@ -133,7 +137,7 @@ class NotificationForwardListenerService : NotificationListenerService() {
         // 内容指纹防抖（5 秒内相同包名、标题和内容的通知只处理一次，且被抑制刷新不续期窗口）
         val window = if (timestamp == null) DEDUPLICATE_WINDOW_MS else STALE_SMS_NOTIFICATION_MAX_AGE_MS
         val deduplicateKey = IncomingSmsService.rawBodyDigest16("$resolvedSubId|$timestamp|$packageName|${extractedSender.ifBlank { title }}|$text")
-        if (!recentDeduplicationMap.claim(deduplicateKey, now, window)) {
+        if (!(isSystemSmsPackage && timestamp != null) && !recentDeduplicationMap.claim(deduplicateKey, now, window)) {
             if (isSystemSmsPackage) SmsNotificationStats.DUPLICATE.record()
             return
         }
@@ -156,7 +160,9 @@ class NotificationForwardListenerService : NotificationListenerService() {
                     SmsNotificationStats.DUPLICATE.record()
                     return@execute
                 }
-                val save = config.saveSystemSms
+                val savedKey = "saved:$deduplicateKey"
+                val forwardedKey = "forwarded:$deduplicateKey"
+                val save = config.saveSystemSms && (completed?.getLong(savedKey, 0L) ?: 0L) <= now
                 val localResult = if (!save) null else runCatching {
                     IncomingSmsService.ensureLocalFallbackSmsPersisted(
                         context = appContext,
@@ -176,7 +182,7 @@ class NotificationForwardListenerService : NotificationListenerService() {
                 }.record()
                 val shouldForward = !isStaleStatusBarReplay && config.forwardSystemSms && acceptSms(config, packageName)
                 var handled = false
-                if (shouldForward) {
+                if (shouldForward && (completed?.getLong(forwardedKey, 0L) ?: 0L) <= now) {
                     SmsNotificationStats.FORWARD_CHECK.record()
                     handled = runCatching {
                         IncomingSmsService.forwardFromNotificationFallback(
@@ -199,7 +205,11 @@ class NotificationForwardListenerService : NotificationListenerService() {
                         entries.entries.sortedBy { it.value as? Long ?: 0L }.take(entries.size - 480)
                             .forEach { edit.remove(it.key) }
                     }
-                    edit.putLong(deduplicateKey, now + window).apply()
+                    if (handled) edit.putLong(forwardedKey, now + window)
+                    if (localResult?.write in setOf(LocalWrite.INSERTED, LocalWrite.EXISTING)) {
+                        edit.putLong(savedKey, now + window)
+                    }
+                    edit.apply()
                 }
             }
             return

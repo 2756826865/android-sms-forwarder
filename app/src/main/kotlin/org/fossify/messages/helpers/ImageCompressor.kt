@@ -40,9 +40,10 @@ class ImageCompressor(private val context: Context) {
                 if (fileSize > compressSize) {
                     val mimeType = contentResolver.getType(uri)!!
                     if (mimeType.isImageMimeType()) {
-                        val byteArray = contentResolver.openInputStream(uri)?.readBytes()!!
-                        var imageFile = File(outputDirectory, System.currentTimeMillis().toString().plus(mimeType.getExtensionFromMimeType()))
-                        imageFile.writeBytes(byteArray)
+                        var imageFile = File.createTempFile("mms-", mimeType.getExtensionFromMimeType(), outputDirectory)
+                        requireNotNull(contentResolver.openInputStream(uri)).use { input ->
+                            imageFile.outputStream().use { output -> input.copyTo(output) }
+                        }
                         val bitmap = loadBitmap(imageFile)
                         val format = if (lossy) {
                             Bitmap.CompressFormat.JPEG
@@ -117,8 +118,15 @@ class ImageCompressor(private val context: Context) {
         }
     }
 
-    private fun loadBitmap(imageFile: File) = BitmapFactory.decodeFile(imageFile.absolutePath).run {
-        determineImageRotation(imageFile, this)
+    private fun loadBitmap(imageFile: File): Bitmap {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(imageFile.absolutePath, options)
+        require(options.outWidth > 0 && options.outHeight > 0)
+        var sample = 1
+        while (maxOf(options.outWidth, options.outHeight) / sample > 2048) sample *= 2
+        options.inJustDecodeBounds = false
+        options.inSampleSize = sample
+        return determineImageRotation(imageFile, requireNotNull(BitmapFactory.decodeFile(imageFile.absolutePath, options)))
     }
 
     private fun determineImageRotation(imageFile: File, bitmap: Bitmap): Bitmap {

@@ -81,6 +81,7 @@ android {
             applicationIdSuffix = ".debug"
         }
         release {
+            if (project.property("VERSION_NAME").toString().contains("-dev")) applicationIdSuffix = ".debug"
             isMinifyEnabled = true
             isShrinkResources = true
             ndk {
