@@ -486,6 +486,7 @@ class SmsRecoveryWorker(
                                     operationId = null,
                                     targetInstanceId = target.instanceId,
                                     ruleId = target.ruleId,
+                                    matchedRuleName = ruleDecision?.matchedRules?.firstOrNull { it.id == target.ruleId }?.name.orEmpty(),
                                     actionId = target.actionId,
                                     bodyAlreadyRendered = true,
                                     allowSimLabelPrefix = target.allowSimLabelPrefix,

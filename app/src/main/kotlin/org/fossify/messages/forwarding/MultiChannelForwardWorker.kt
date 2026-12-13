@@ -176,6 +176,10 @@ class MultiChannelForwardWorker(
         val config = MultiForwardConfig(applicationContext)
         val instance = config.getChannelInstanceById(instanceId)
         val type = instance?.channelType ?: plan.getJSONArray("types").getString(next)
+        val matchedRuleName = runCatching {
+            ForwardingHistoryStore(applicationContext)
+                .record(inputData.getString(KEY_HISTORY_RECORD_ID).orEmpty())?.matchedRuleName
+        }.getOrNull().orEmpty()
         enqueueSingle(
             context = applicationContext,
             sender = inputData.getString(KEY_SENDER).orEmpty(),
@@ -197,6 +201,7 @@ class MultiChannelForwardWorker(
             originalSmsDirectSource = inputData.getString(KEY_SMS_DIRECT_SOURCE).orEmpty(),
             rawBody = inputData.getString(KEY_RAW_SMS_BODY).orEmpty(),
             rawBodyHashOverride = inputData.getString(KEY_RAW_BODY_HASH).orEmpty(),
+            matchedRuleName = matchedRuleName,
         )
     }
 
@@ -2007,6 +2012,7 @@ class MultiChannelForwardWorker(
             rawBodyHashOverride: String = "",
             isNetworkFailover: Boolean = false,
             readBatch: SmsReadBatch? = null,
+            matchedRuleName: String = "",
         ) {
             val stableSmsDirectSource = originalSmsDirectSource.ifBlank {
                 SmsDirectBillingPolicy.workerSource(uniqueId, receivedAt, uniqueId)
@@ -2033,7 +2039,8 @@ class MultiChannelForwardWorker(
                         body = body,
                         receivedAt = receivedAt,
                         subscriptionId = subscriptionId,
-                        isTest = isTest
+                        isTest = isTest,
+                        matchedRuleName = matchedRuleName.ifBlank { retryOf?.matchedRuleName.orEmpty() },
                     )
                     history.markSkipped(historyId, "检测到通道组循环引用，已停止展开")
                     return
@@ -2061,7 +2068,8 @@ class MultiChannelForwardWorker(
                         body = body,
                         receivedAt = receivedAt,
                         subscriptionId = subscriptionId,
-                        isTest = isTest
+                        isTest = isTest,
+                        matchedRuleName = matchedRuleName.ifBlank { retryOf?.matchedRuleName.orEmpty() },
                     )
                     history.markSkipped(historyId, "通道组没有可发送的成员")
                     return
@@ -2080,7 +2088,8 @@ class MultiChannelForwardWorker(
                             body = body,
                             receivedAt = receivedAt,
                             subscriptionId = subscriptionId,
-                            isTest = isTest
+                            isTest = isTest,
+                            matchedRuleName = matchedRuleName.ifBlank { retryOf?.matchedRuleName.orEmpty() },
                         )
                         history.markSkipped(historyId, "通道组没有可发送的有效成员实例")
                         return
@@ -2104,7 +2113,7 @@ class MultiChannelForwardWorker(
                         "$uniqueId-step-0", first.channelType, setOf(first.id), isTest, operationId,
                         first.id, ruleId, actionId, bodyAlreadyRendered, visitedGroupIds + groupIdentity,
                         threadId, plan.toString(), originalSim, allowSimLabelPrefix, stableSmsDirectSource,
-                        rawBody = rawBody, rawBodyHashOverride = rawBodyHashOverride)
+                        rawBody = rawBody, rawBodyHashOverride = rawBodyHashOverride, matchedRuleName = matchedRuleName)
                     return
                 }
                 members.forEach { member ->
@@ -2134,6 +2143,7 @@ class MultiChannelForwardWorker(
                         rawBody = rawBody,
                         rawBodyHashOverride = rawBodyHashOverride,
                         readBatch = readBatch,
+                        matchedRuleName = matchedRuleName,
                     )
                 }
                 return
@@ -2164,6 +2174,7 @@ class MultiChannelForwardWorker(
                 receivedAt = receivedAt,
                 subscriptionId = subscriptionId,
                 isTest = isTest,
+                matchedRuleName = matchedRuleName.ifBlank { retryOf?.matchedRuleName.orEmpty() },
             )
             val uniqueWorkName = "multi-forward-$uniqueId-$effectiveChannel"
             val existingRecord = history.record(historyRecordId)

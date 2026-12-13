@@ -564,6 +564,7 @@ open class IncomingSmsService : Service() {
                             operationId = operationId,
                             targetInstanceId = target.instanceId,
                             ruleId = target.ruleId,
+                            matchedRuleName = ruleDecision.matchedRules.firstOrNull { it.id == target.ruleId }?.name.orEmpty(),
                             actionId = target.actionId,
                             bodyAlreadyRendered = true,
                             allowSimLabelPrefix = target.allowSimLabelPrefix,
@@ -1158,6 +1159,7 @@ open class IncomingSmsService : Service() {
                         allowedChannels = setOf(target.instanceId.ifBlank { target.channelType }),
                         isTest = false, operationId = operationId, targetInstanceId = target.instanceId,
                         ruleId = target.ruleId, actionId = target.actionId, bodyAlreadyRendered = true,
+                        matchedRuleName = ruleDecision.matchedRules.firstOrNull { it.id == target.ruleId }?.name.orEmpty(),
                         allowSimLabelPrefix = target.allowSimLabelPrefix, threadId = threadId,
                         rawBody = body)
                     enqueued++
