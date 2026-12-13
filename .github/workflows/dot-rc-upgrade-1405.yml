@@ -1,0 +1,137 @@
+name: Verify signed 1.3.3 to 1.4.0 upgrade
+on:
+  push:
+    branches: [qa/rc-upgrade-1.4.0-1405]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  upgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      RC_SHA: d847beb5f43351afb8cedc7296e795a0dbd50b9b
+      PACKAGE: com.helyu.smsforwarder
+      STABLE_SHA256: e5faaf050c568ec36187a32b5e030e3c0dda7e952455eb29bd836e0bec7dd2ff
+      CERT_SHA256: 227d5ed7b74462e37d6e88c424eb0aad58a33acb1b6e193f2e2d08a650107c96
+    steps:
+      - name: Fetch exact public stable APK and signed candidate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --retry 3 -fsSL https://github.com/2756826865/android-sms-forwarder/releases/download/v1.3.3/SMS-Forwarder-1.3.3-release.apk -o stable.apk
+          printf '%s  stable.apk\n' "$STABLE_SHA256" | sha256sum -c
+          run_id=
+          for i in $(seq 1 60); do
+            run="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build-custom-apk.yml/runs?head_sha=$RC_SHA&event=push" --jq '.workflow_runs[0] | select(. != null) | [.id,.status,.conclusion] | @tsv' || true)"
+            IFS=$'\t' read -r id status outcome <<< "$run"
+            if [ "$status" = completed ]; then
+              test "$outcome" = success || { echo "Signed build $id did not succeed: $outcome"; exit 1; }
+              run_id="$id"
+              break
+            fi
+            sleep 10
+          done
+          test -n "$run_id"
+          gh run download "$run_id" -R "$GITHUB_REPOSITORY" -n SMS-Forwarder-1.4.0-release -D "$RUNNER_TEMP/candidate"
+          apk="$RUNNER_TEMP/candidate/SMS-Forwarder-1.4.0-release.apk"
+          expected="$(awk 'NR==1 {print $1}' "$apk.sha256")"
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$expected" "$apk" | sha256sum -c
+          echo "Candidate build run: $run_id"
+      - name: Verify production identity, signing and version codes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          tools="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)"
+          test -n "$tools"
+          dir="$(dirname "$tools")"
+          argv=("$RUNNER_TEMP/stable.apk" "$RUNNER_TEMP/candidate/SMS-Forwarder-1.4.0-release.apk")
+          versions=(1303 1405)
+          for i in 0 1; do
+            f="${argv[$i]}"
+            "$dir/aapt" dump badging "$f" > "rc-badging-$i.txt"
+            grep -F "package: name='$PACKAGE' versionCode='${versions[$i]}'" "rc-badging-$i.txt"
+            grep -E "^sdkVersion:|^targetSdkVersion:|^native-code:" "rc-badging-$i.txt"
+            "$tools" verify --print-certs "$f" > "rc-certs-$i.txt"
+            grep -F "certificate SHA-256 digest: $CERT_SHA256" "rc-certs-$i.txt"
+          done
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Add local upgrade check
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/install-upgrade-check.sh" <<'SCRIPT'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          pkg="$PACKAGE"
+          stable="$RUNNER_TEMP/stable.apk"
+          candidate="$RUNNER_TEMP/candidate/SMS-Forwarder-1.4.0-release.apk"
+          echo "Guest ABIs: $(adb shell getprop ro.product.cpu.abilist)"
+          adb install --no-incremental "$stable"
+          adb shell dumpsys package "$pkg" > "$RUNNER_TEMP/stable-package.txt"
+          grep -F 'versionCode=1303' "$RUNNER_TEMP/stable-package.txt"
+          uid_before="$(awk '/userId=/{print $1;exit}' "$RUNNER_TEMP/stable-package.txt")"
+          test -n "$uid_before"
+          adb root
+          adb wait-for-device
+          test "$(adb shell id -u | tr -d '\r')" = 0
+          adb shell am force-stop "$pkg"
+          dir="/data/user/0/$pkg"
+          owner="$(adb shell stat -c %u:%g "$dir" | tr -d '\r')"
+          [[ "$owner" =~ ^[0-9]+:[0-9]+$ ]]
+          # Blank emulator only: seed a valid, inert preference, with no forwarding routes or credentials.
+          adb shell "mkdir -p '$dir/shared_prefs'; chown '$owner' '$dir/shared_prefs'; chmod 0771 '$dir/shared_prefs'"
+          printf '%s\n' '<?xml version="1.0" encoding="utf-8" standalone="yes" ?>' '<map><int name="forwarding_delay_seconds" value="17" /></map>' > "$RUNNER_TEMP/upgrade-fixture.xml"
+          prefs="$dir/shared_prefs/multi_channel_forwarding.xml"
+          adb push "$RUNNER_TEMP/upgrade-fixture.xml" "$prefs"
+          adb shell "chown '$owner' '$prefs'; chmod 0660 '$prefs'; restorecon -RF '$dir/shared_prefs'"
+          adb shell cat "$prefs" | grep -F 'name="forwarding_delay_seconds" value="17"'
+          adb install --no-incremental -r "$candidate"
+          adb shell dumpsys package "$pkg" > "$RUNNER_TEMP/candidate-package.txt"
+          grep -F 'versionCode=1405' "$RUNNER_TEMP/candidate-package.txt"
+          uid_after="$(awk '/userId=/{print $1;exit}' "$RUNNER_TEMP/candidate-package.txt")"
+          test "$uid_before" = "$uid_after"
+          before_launch="$(adb shell cat "$prefs")"
+          grep -F 'name="forwarding_delay_seconds" value="17"' <<< "$before_launch"
+          adb logcat -c
+          component="$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$pkg" | tr -d '\r' | tail -1)"
+          [[ "$component" == "$pkg/"* ]]
+          adb shell am start -W -n "$component" > "$RUNNER_TEMP/upgrade-launch.txt"
+          grep -F 'Status: ok' "$RUNNER_TEMP/upgrade-launch.txt"
+          sleep 4
+          adb logcat -d -s AndroidRuntime:E > "$RUNNER_TEMP/upgrade-runtime.txt"
+          if grep -F "Process: $pkg," "$RUNNER_TEMP/upgrade-runtime.txt"; then exit 1; fi
+          adb shell pidof "$pkg"
+          after_launch="$(adb shell cat "$prefs")"
+          grep -F 'name="forwarding_delay_seconds" value="17"' <<< "$after_launch"
+          printf 'Signed v1.3.3 → 1.4.0: install -r, same UID, retained forwarding delay, launch passed. No SMS sent.\n' | tee "$RUNNER_TEMP/upgrade-summary.txt"
+          SCRIPT
+      - name: Run overwrite and launch on Android 11
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 30
+          target: google_apis
+          arch: x86_64
+          ram-size: 2048M
+          disable-animations: true
+          script: bash "$RUNNER_TEMP/install-upgrade-check.sh"
+      - name: Preserve upgrade evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-upgrade-1.4.0-report
+          path: |
+            ${{ runner.temp }}/rc-badging-*.txt
+            ${{ runner.temp }}/rc-certs-*.txt
+            ${{ runner.temp }}/upgrade-launch.txt
+            ${{ runner.temp }}/upgrade-runtime.txt
+            ${{ runner.temp }}/upgrade-summary.txt
+          if-no-files-found: ignore
