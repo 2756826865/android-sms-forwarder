@@ -1,0 +1,13 @@
+name: Hold 1.4.0 publication for documentation review
+on:
+  push:
+    branches: [qa/hold-release-1405-49075016534]
+permissions: {}
+concurrency:
+  group: build-custom-apk-refs/heads/main
+  cancel-in-progress: true
+jobs:
+  hold:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo 'Publication temporarily held for release-documentation review.'
