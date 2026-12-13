@@ -30,7 +30,7 @@ jobs:
           arch: x86_64
           ram-size: 2048M
           disable-animations: true
-          script: bash ./gradlew :app:connectedCoreDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=org.fossify.messages.messaging.SmsPrivacyReceiptTest,org.fossify.messages.messaging.SmsIngressDeliveryTest,org.fossify.messages.messaging.SmsRecoveryScanStateTest,org.fossify.messages.compatibility.OEMCompatibilityTest,org.fossify.messages.ui.DashboardUiTest,org.fossify.messages.ui.ForwardingCenterUiTest,org.fossify.messages.ui.DiagnosticsUiTest,org.fossify.messages.ui.UIArchitectureTest,org.fossify.messages.outbox.OutboxDispatcherTest
+          script: bash ./gradlew :app:connectedCoreDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=org.fossify.messages.messaging.SmsPrivacyReceiptTest,org.fossify.messages.messaging.SmsIngressDeliveryTest,org.fossify.messages.messaging.SmsRecoveryScanStateTest,org.fossify.messages.compatibility.OEMCompatibilityTest,org.fossify.messages.ui.DashboardUiTest,org.fossify.messages.ui.ForwardingCenterUiTest,org.fossify.messages.ui.DiagnosticsUiTest,org.fossify.messages.ui.UIArchitectureTest,org.fossify.messages.outbox.OutboxDispatcherTest,org.fossify.messages.helpers.PowerUsageSettingsTest
       - name: Upload test reports only
         if: always()
         uses: actions/upload-artifact@v4

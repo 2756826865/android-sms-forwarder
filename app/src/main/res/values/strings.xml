@@ -691,6 +691,11 @@
     <string name="background_sms_off">短信守护已关闭</string>
     <string name="background_remote_count">远程来源 %1$d/%2$d 已就绪</string>
     <string name="background_remote_restoring">待恢复</string>
+    <string name="gateway_power_usage_title">耗电诊断</string>
+    <string name="gateway_power_usage_description">应用耗电由 Android 系统统计。下方是本次进程的后台活动次数，不代表耗电量。</string>
+    <string name="gateway_power_usage_open">查看系统耗电</string>
+    <string name="gateway_power_usage_app_details">已打开应用详情，请查看其中的「电池」；没有该项时，请到系统设置搜索「电量使用情况」。</string>
+    <string name="gateway_power_usage_manual">请在系统设置中搜索「电量使用情况」，然后选择短信转发器。</string>
     <string name="gateway_background_activity">本次进程内，保活启动指令 %1$d 次，收信复用服务 %2$d 次。补偿扫描 %3$d 次，其中 %4$d 次跳过空通知队列。</string>
     <string name="dashboard_layout_title">大盘统计布局</string>
     <string name="dashboard_layout_auto">自动</string>
