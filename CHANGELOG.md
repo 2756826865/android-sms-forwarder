@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0]
+
+版本代码：1405。
+
+- 新增逐条查看转发过程，分别显示失败、结果未知和跳过原因。
+- 改进暂停、收件去重、待发任务和单条短信已读确认。
+- 修复通道设置反馈、双卡摘要、主题显示、导入素材和大盘统计。
+- 减少空轮询与离线重连，增加系统耗电快捷入口，修正 Flyme 诊断标签。
+
+[升级及版本说明](docs/release-1.4.0.md)
+
 ## [1.3.3] - 2026-11-28
 
 版本代码：1303。开发者界面（信息 / 大盘 / 通道 / 设置）四大模块美学重塑、多语种验证码提取及明文配置备份/全量明文日志完整性升级，保留 `v1.3.2` 完整功能回退基线。
