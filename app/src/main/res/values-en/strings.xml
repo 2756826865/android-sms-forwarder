@@ -1,4 +1,9 @@
 <resources>
+    <string name="gateway_power_usage_title">Power use diagnostics</string>
+    <string name="gateway_power_usage_description">Android reports battery usage by app. These background activity counts are for this process only and do not measure energy use.</string>
+    <string name="gateway_power_usage_open">View system battery usage</string>
+    <string name="gateway_power_usage_app_details">App info opened. Look for Battery, or search Settings for battery usage.</string>
+    <string name="gateway_power_usage_manual">Search for battery usage in system Settings, then select SMS Forwarder.</string>
     <string name="gateway_background_activity">This process received %1$d service start commands and reused the service %2$d times. Of %3$d recovery scans, %4$d skipped an empty notification queue.</string>
     <string name="dashboard_layout_title">Dashboard metrics</string>
     <string name="dashboard_layout_auto">Auto</string>

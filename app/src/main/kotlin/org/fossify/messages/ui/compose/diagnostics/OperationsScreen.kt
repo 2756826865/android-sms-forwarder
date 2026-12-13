@@ -71,7 +71,6 @@ import org.fossify.messages.helpers.DeviceCompatHelper
 import org.fossify.messages.helpers.RecentTasksVisibility
 import org.fossify.messages.observability.bundle.DiagnosticBundleGenerator
 import org.fossify.messages.observability.log.LogLevel
-import org.fossify.messages.services.BackgroundActivityStats
 import org.fossify.messages.services.SmsNotificationStats
 import org.fossify.messages.services.SmsKeepAliveService
 import org.fossify.messages.ui.common.UiState
@@ -209,6 +208,7 @@ fun OperationsContent(
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         if (section == "保活设置") {
+        item { PowerUsageCard() }
         // 1. 厂商保活与白名单一键直达向导 (OEM Whitelist Wizard)
         item {
             Surface(
@@ -420,18 +420,6 @@ fun OperationsContent(
                                     fontSize = 11.sp,
                                     color = if (keepAliveEnabled) BrandGreen else secondaryTextColor,
                                     maxLines = 3
-                                )
-                                val stats by BackgroundActivityStats.current.collectAsState()
-                                Text(
-                                    text = stringResource(
-                                        R.string.gateway_background_activity,
-                                        stats.serviceStarts,
-                                        stats.reusedReceipts,
-                                        stats.recoveryScans,
-                                        stats.emptyAlertChecks,
-                                    ),
-                                    fontSize = 11.sp,
-                                    color = secondaryTextColor,
                                 )
                                 Text(
                                     text = stringResource(

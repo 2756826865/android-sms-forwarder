@@ -104,6 +104,11 @@
     <string name="restore_confirmation">%sを復元してよろしいですか？</string>
     <string name="restore_whole_conversation_confirmation">この会話の全てのメッセージを復元してよろしいですか？</string>
     <string name="couldnt_download_mms">MMSをダウンロードできませんでした</string>
+    <string name="gateway_power_usage_title">バッテリー使用状況の診断</string>
+    <string name="gateway_power_usage_description">アプリごとのバッテリー使用量は Android が集計します。以下は現在のプロセスのバックグラウンド動作回数で、消費電力ではありません。</string>
+    <string name="gateway_power_usage_open">システムのバッテリー使用状況を表示</string>
+    <string name="gateway_power_usage_app_details">アプリ情報の「バッテリー」を確認してください。見つからない場合は設定でバッテリー使用状況を検索してください。</string>
+    <string name="gateway_power_usage_manual">システム設定でバッテリー使用状況を検索し、SMS Forwarder を選択してください。</string>
     <string name="gateway_background_activity">プロセス開始後の起動指示 %1$d 回、受信時のサービス再利用 %2$d 回。復旧スキャン %3$d 回のうち通知待ちなし %4$d 回。</string>
     <string name="dashboard_layout_title">統計のレイアウト</string>
     <string name="dashboard_layout_auto">自動</string>
