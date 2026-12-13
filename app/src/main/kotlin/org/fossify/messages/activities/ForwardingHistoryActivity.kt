@@ -24,6 +24,7 @@ import org.fossify.messages.extensions.showSmsStyled
 import org.fossify.messages.forwarding.ForwardingChannels
 import org.fossify.messages.forwarding.ForwardingHistoryRecord
 import org.fossify.messages.forwarding.ForwardingHistoryStore
+import org.fossify.messages.forwarding.ForwardingHistoryTrace
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -35,6 +36,7 @@ class ForwardingHistoryActivity : SimpleActivity() {
     private var visibleLimit = 50
     private var refreshJob: Job? = null
     private var diagnosticsJob: Job? = null
+    private var traceJob: Job? = null
 
     @Subscribe(threadMode = ThreadMode.MAIN)
     fun onHistoryChanged(event: Events.RefreshDashboard) {
@@ -72,6 +74,7 @@ class ForwardingHistoryActivity : SimpleActivity() {
         EventBus.getDefault().unregister(this)
         refreshJob?.cancel()
         diagnosticsJob?.cancel()
+        traceJob?.cancel()
         super.onPause()
     }
 
@@ -88,7 +91,7 @@ class ForwardingHistoryActivity : SimpleActivity() {
         binding.forwardingHistoryEmpty.visibility = if (records.isEmpty()) View.VISIBLE else View.GONE
         binding.forwardingHistoryClear.isEnabled = records.isNotEmpty()
         records
-            .groupBy { it.workId.ifBlank { it.recordId } }
+            .groupBy(ForwardingHistoryTrace::key)
             .values
             .sortedByDescending { group -> group.maxOf(ForwardingHistoryRecord::updatedAt) }
             .forEach { binding.forwardingHistoryList.addView(createMessageView(it)) }
@@ -107,7 +110,7 @@ class ForwardingHistoryActivity : SimpleActivity() {
     }
 
     private fun createMessageView(records: List<ForwardingHistoryRecord>): View {
-        val message = records.first()
+        val message = records.firstOrNull { it.channel == "system" } ?: records.first()
         val density = resources.displayMetrics.density
         fun dp(value: Int) = (value * density).toInt()
         return LinearLayout(this).apply {
@@ -143,6 +146,13 @@ class ForwardingHistoryActivity : SimpleActivity() {
                 setPadding(0, dp(8), 0, 0)
             })
 
+            addView(android.widget.Button(context, null,
+                android.R.attr.borderlessButtonStyle).apply {
+                setText(R.string.forward_trace_open)
+                setTextColor(ContextCompat.getColor(context, R.color.miui_action_blue))
+                setOnClickListener { showTrace(message.recordId) }
+            })
+
             records.sortedBy { resolveChannelDisplayName(it.channel) }.forEachIndexed { index, record ->
                 if (index > 0) {
                     addView(View(context).apply {
@@ -168,7 +178,7 @@ class ForwardingHistoryActivity : SimpleActivity() {
                             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                         })
                         addView(TextView(context).apply {
-                            text = statusLabel(record.status)
+                            text = getString(ForwardingHistoryTrace.outcome(record.status))
                             textSize = 14f
                             setTypeface(typeface, Typeface.BOLD)
                             setTextColor(ContextCompat.getColor(context, statusColor(record.status)))
@@ -190,7 +200,8 @@ class ForwardingHistoryActivity : SimpleActivity() {
                     if (record.status in setOf(ForwardingHistoryStore.STATUS_FAILED, ForwardingHistoryStore.STATUS_UNKNOWN)) {
                         addView(TextView(context).apply {
                             val unavailable = org.fossify.messages.forwarding.ForwardingRetry.unavailableReason(context, record)
-                            text = unavailable ?: "检查并重试此通道"
+                            text = unavailable ?: if (record.status == ForwardingHistoryStore.STATUS_UNKNOWN)
+                                getString(R.string.forward_trace_check_before_retry) else "检查并重试此通道"
                             isEnabled = unavailable == null
                             alpha = if (isEnabled) 1f else 0.6f
                             setPadding(0, dp(10), 0, dp(10))
@@ -210,6 +221,61 @@ class ForwardingHistoryActivity : SimpleActivity() {
                     })
                 })
             }
+        }
+    }
+
+    private fun showTrace(recordId: String) {
+        if (traceJob?.isActive == true) return
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.forward_trace_open)
+            .setMessage(R.string.forward_trace_loading)
+            .setPositiveButton(android.R.string.ok, null)
+            .create()
+        dialog.showSmsStyled()
+        val job = lifecycleScope.launch {
+            val records = withContext(Dispatchers.IO) {
+                try {
+                    history.traceRecords(recordId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            if (!dialog.isShowing) return@launch
+            dialog.setMessage(when {
+                records == null -> getString(R.string.forward_trace_read_error)
+                records.isEmpty() -> getString(R.string.forward_trace_missing)
+                else -> renderTrace(records)
+            })
+        }
+        traceJob = job
+        dialog.setOnDismissListener { job.cancel() }
+    }
+
+    private fun renderTrace(records: List<ForwardingHistoryRecord>): String = buildString {
+        val first = records.first()
+        val time = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()).format(Date(first.receivedAt))
+        appendLine(getString(R.string.forward_trace_step_received, getString(ForwardingHistoryTrace.source(first)), time))
+        val rules = records.map { it.matchedRuleName }.filter(String::isNotBlank).distinct()
+        val systemDecisions = records.filter { it.channel == "system" }
+            .map { it.detail }.filter(String::isNotBlank).distinct()
+        val decision = (rules + systemDecisions).ifEmpty { listOf(getString(R.string.forward_trace_rule_missing)) }
+        appendLine(getString(R.string.forward_trace_step_rule, decision.joinToString("\n")))
+        appendLine()
+        appendLine(getString(R.string.forward_trace_step_delivery))
+        val targets = records.filter { it.channel != "system" }
+        if (targets.isEmpty()) appendLine(getString(R.string.forward_trace_no_targets))
+        for (record in targets) {
+            val channel = resolveChannelDisplayName(record.channel)
+            val label = if (record.matchedRuleName.isBlank() || rules.size <= 1) channel else
+                getString(R.string.forward_trace_target_rule, channel, record.matchedRuleName)
+            appendLine(getString(R.string.forward_trace_target_status, label,
+                getString(ForwardingHistoryTrace.outcome(record.status))))
+            if (record.detail.isNotBlank()) appendLine(record.detail)
+        }
+        if (targets.any { it.status == ForwardingHistoryStore.STATUS_UNKNOWN }) {
+            appendLine().append(getString(R.string.forward_trace_unknown_help))
         }
     }
 
@@ -235,7 +301,10 @@ class ForwardingHistoryActivity : SimpleActivity() {
     private fun confirmRetry(record: ForwardingHistoryRecord) {
         AlertDialog.Builder(this)
             .setTitle("仅重试此通道")
-            .setMessage("先核对原任务已失败或取消，再仅重试此通道一次，不重新匹配规则或执行整个通道组。已尝试发送的收费短信禁止从日志重试。失败记录也可能已经送达，请先核对接收端。")
+            .setMessage(getString(
+                if (record.status == ForwardingHistoryStore.STATUS_UNKNOWN) R.string.forward_trace_retry_unknown
+                else R.string.forward_trace_retry_failed
+            ))
             .setPositiveButton("确认重试") { _, _ ->
                 lifecycleScope.launch {
                     val result = withContext(Dispatchers.IO) {
@@ -282,17 +351,6 @@ class ForwardingHistoryActivity : SimpleActivity() {
             return "已删除的通道实例 (${instanceId.take(8)})"
         }
         return ForwardingChannels.displayName(channel)
-    }
-
-    private fun statusLabel(status: String) = when (status) {
-        ForwardingHistoryStore.STATUS_QUEUED -> "已入队"
-        ForwardingHistoryStore.STATUS_WAITING_NETWORK -> "等待网络"
-        ForwardingHistoryStore.STATUS_RUNNING -> "发送中"
-        ForwardingHistoryStore.STATUS_SUCCESS -> "成功"
-        ForwardingHistoryStore.STATUS_RETRY -> "等待重试"
-        ForwardingHistoryStore.STATUS_UNKNOWN -> "结果未知"
-        ForwardingHistoryStore.STATUS_SKIPPED -> "已跳过"
-        else -> "失败"
     }
 
     private fun statusColor(status: String) = when (status) {

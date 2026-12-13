@@ -24,6 +24,7 @@ data class ForwardingHistoryRecord(
     val updatedAt: Long,
     val isTest: Boolean,
     val retryAt: Long = 0L,
+    val matchedRuleName: String = "",
 ) {
     internal fun waitingForServer(now: Long) = status in setOf("retry", "running", "queued", "waiting_network") && retryAt > now
 }
@@ -60,6 +61,27 @@ class ForwardingHistoryStore(context: Context) {
 
     fun record(id: String): ForwardingHistoryRecord? = synchronized(lock) {
         readRecord(database, id)
+    }
+
+    /** Read all retained sibling targets on demand, including ones beyond the current list page. */
+    internal fun traceRecords(id: String): List<ForwardingHistoryRecord> = synchronized(lock) {
+        val db = database
+        val record = readRecord(db, id) ?: return@synchronized emptyList()
+        val root = ForwardingHistoryTrace.smsRoot(record)
+        val exactWorkId = if (root == null) record.workId else root
+        if (exactWorkId.isBlank()) return@synchronized listOf(record)
+        val workClause = if (root == null) "work_id=?" else
+            "(work_id=? OR (work_id>=? AND work_id<?))"
+        val keyArgs = if (root == null) listOf(exactWorkId) else listOf(root, "$root-", "$root.")
+        val key = ForwardingHistoryTrace.key(record)
+        db.rawQuery(
+            "SELECT payload FROM history WHERE is_test=? AND received_at=? AND $workClause ORDER BY updated_at, record_id",
+            arrayOf(if (record.isTest) "1" else "0", record.receivedAt.toString(), *keyArgs.toTypedArray()),
+        ).use { cursor -> buildList {
+            while (cursor.moveToNext()) {
+                decode("[${cursor.getString(0)}]").filterTo(this) { ForwardingHistoryTrace.key(it) == key }
+            }
+        } }
     }
 
     /**
@@ -393,6 +415,7 @@ class ForwardingHistoryStore(context: Context) {
         receivedAt: Long,
         subscriptionId: Int,
         isTest: Boolean,
+        matchedRuleName: String = "",
     ): String = synchronized(lock) {
         val recordId = recordId(workId, channel)
         val db = database
@@ -416,6 +439,7 @@ class ForwardingHistoryStore(context: Context) {
             detail = "正在提交发送任务",
             updatedAt = System.currentTimeMillis(),
             isTest = isTest,
+            matchedRuleName = matchedRuleName.take(120),
         )
         db.beginTransaction()
         try {
@@ -621,6 +645,7 @@ class ForwardingHistoryStore(context: Context) {
         .put("detail", record.detail)
         .put("updatedAt", record.updatedAt)
         .put("isTest", record.isTest)
+        .put("matchedRuleName", record.matchedRuleName)
 
     private fun decode(raw: String): List<ForwardingHistoryRecord> = runCatching {
         val array = JSONArray(raw)
@@ -645,6 +670,7 @@ class ForwardingHistoryStore(context: Context) {
                         detail = item.optString("detail"),
                         updatedAt = item.optLong("updatedAt"),
                         isTest = item.optBoolean("isTest"),
+                        matchedRuleName = item.optString("matchedRuleName"),
                     ),
                 )
             }
