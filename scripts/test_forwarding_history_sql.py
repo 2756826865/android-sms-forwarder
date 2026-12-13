@@ -10,6 +10,7 @@ STORE = (ROOT / 'ForwardingHistoryStore.kt').read_text()
 SCHEMA = re.search(r'const val CREATE_HISTORY = "([^"]+)"', DATABASE).group(1)
 PAGE = re.search(r'"(SELECT payload FROM history ORDER BY [^"]+)"', STORE).group(1)
 COUNTS = re.search(r'"(SELECT status, COUNT\(\*\) FROM history [^"]+)"', STORE).group(1)
+DASHBOARD = re.search(r'"(SELECT payload FROM history WHERE is_test = 0 AND received_at [^"]+)"', STORE).group(1)
 RETENTION = re.search(r'"(DELETE FROM history WHERE status [^"]+)"', STORE).group(1).replace('$MAX_RECORDS', '2000')
 
 
@@ -40,6 +41,31 @@ class HistorySqlTest(unittest.TestCase):
         self.add(3, at=200)
         self.add(4, at=100, test=1)
         self.assertEqual(dict(self.db.execute(COUNTS, (100, 200))), {'success': 1, 'failed': 1})
+
+    def dashboard_records(self, statuses, limit=20):
+        query = DASHBOARD.replace('$placeholders', ','.join('?' for _ in statuses))
+        return [row[0] for row in self.db.execute(query, (100, 200, *statuses, limit))]
+
+    def test_dashboard_details_match_date_and_test_scope(self):
+        for row in [('failed-today', 'failed', 100, 0), ('unknown', 'unknown', 150, 0),
+                    ('test', 'failed', 170, 1), ('yesterday', 'failed', 99, 0),
+                    ('tomorrow', 'failed', 200, 0)]:
+            self.add(*row)
+        counts = dict(self.db.execute(COUNTS, (100, 200)))
+        self.assertEqual(counts, {'failed': 1, 'unknown': 1})
+        self.assertEqual(self.dashboard_records(('failed',)), ['failed-today'])
+        self.assertEqual(self.dashboard_records(('unknown',)), ['unknown'])
+
+    def test_dashboard_limit_applies_after_filter_not_to_recent_all(self):
+        self.add('queued', 'queued', 100)
+        self.add('running', 'running', 100)
+        self.add('on-hold', 'waiting_network', 101)
+        self.add('retry', 'retry', 102)
+        for i in range(60):
+            self.add('later-test-' + str(i), 'success', 140 + i, 1)
+        self.assertEqual(self.dashboard_records(('queued', 'running', 'retry', 'waiting_network'), 3),
+                         ['retry', 'on-hold', 'running'])
+        self.assertEqual(self.dashboard_records(('success',)), [])
 
     def test_retention_preserves_active_tasks(self):
         self.add('active', status='running', at=0)

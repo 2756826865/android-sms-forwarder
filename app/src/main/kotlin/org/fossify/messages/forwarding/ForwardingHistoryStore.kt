@@ -28,6 +28,18 @@ data class ForwardingHistoryRecord(
     internal fun waitingForServer(now: Long) = status in setOf("retry", "running", "queued", "waiting_network") && retryAt > now
 }
 
+internal enum class DashboardForwardingFilter(vararg val statuses: String) {
+    SUCCESS("success"),
+    PENDING("queued", "running", "retry", "waiting_network"),
+    FAILED("failed"),
+    UNKNOWN("unknown"),
+}
+
+internal data class DashboardForwardingWindow(
+    val counts: Map<DashboardForwardingFilter, Int>,
+    val records: Map<DashboardForwardingFilter, List<ForwardingHistoryRecord>>,
+)
+
 class ForwardingHistoryStore(context: Context) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -341,12 +353,36 @@ class ForwardingHistoryStore(context: Context) {
     }
 
     fun countsBetween(start: Long, end: Long): Map<String, Int> = synchronized(lock) {
-        database.rawQuery(
+        countsBetween(database, start, end)
+    }
+
+    private fun countsBetween(db: SQLiteDatabase, start: Long, end: Long): Map<String, Int> =
+        db.rawQuery(
             "SELECT status, COUNT(*) FROM history WHERE is_test = 0 AND received_at >= ? AND received_at < ? GROUP BY status",
             arrayOf(start.toString(), end.toString())
         ).use { cursor -> buildMap {
             while (cursor.moveToNext()) put(cursor.getString(0), cursor.getInt(1))
         } }
+
+    /** Read metric and detail from the same date/test scope and the same locked snapshot. */
+    internal fun dashboardWindow(start: Long, end: Long, limit: Int): DashboardForwardingWindow = synchronized(lock) {
+        require(limit in 1..MAX_RECORDS && start < end)
+        val db = database
+        val statusCounts = countsBetween(db, start, end)
+        val filters = DashboardForwardingFilter.entries
+        val counts = filters.associateWith { filter -> filter.statuses.sumOf { statusCounts[it] ?: 0 } }
+        val records = filters.associateWith { filter ->
+            if (counts.getValue(filter) == 0) emptyList() else {
+                val placeholders = filter.statuses.joinToString(",") { "?" }
+                db.rawQuery(
+                    "SELECT payload FROM history WHERE is_test = 0 AND received_at >= ? AND received_at < ? AND status IN ($placeholders) ORDER BY updated_at DESC, record_id DESC LIMIT ?",
+                    arrayOf(start.toString(), end.toString(), *filter.statuses, limit.toString()),
+                ).use { cursor -> buildList {
+                    while (cursor.moveToNext()) addAll(decode("[${cursor.getString(0)}]"))
+                } }
+            }
+        }
+        DashboardForwardingWindow(counts, records)
     }
 
     fun registerQueued(

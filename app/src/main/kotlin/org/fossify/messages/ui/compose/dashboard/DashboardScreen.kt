@@ -252,7 +252,7 @@ fun DashboardContent(
     val channelInstances by channelRepo.instancesFlow.collectAsState()
     var selectedRecord by remember { mutableStateOf<org.fossify.messages.forwarding.ForwardingHistoryRecord?>(null) }
     var retryConfirmRecord by remember { mutableStateOf<org.fossify.messages.forwarding.ForwardingHistoryRecord?>(null) }
-    var historyFilter by remember { mutableStateOf("ALL") } // ALL, SUCCESS, PENDING, FAILED
+    var historyFilter by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("ALL") }
     val retryScope = androidx.compose.runtime.rememberCoroutineScope()
     val timeFormat = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
     val isDark = org.fossify.messages.ui.compose.theme.LocalGatewayDark.current
@@ -560,7 +560,7 @@ fun DashboardContent(
 
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
-                        text = "点击下方指标可筛选最近流水；成功表示通道受理，不含测试。",
+                        text = "成功、队列与失败可查看今日实际转发；成功表示通道受理。",
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -595,23 +595,32 @@ fun DashboardContent(
                             }
                         }
                     }
+                    if (stats.todayForwardUnknownCount > 0) {
+                        androidx.compose.material3.TextButton(onClick = {
+                            historyFilter = if (historyFilter == "UNKNOWN") "ALL" else "UNKNOWN"
+                        }) {
+                            Text("今日结果未知：${stats.todayForwardUnknownCount} 条")
+                        }
+                    }
                 }
             }
         }
 
         val historyCard: @Composable LazyItemScope.() -> Unit = {
-            val filteredRecords = remember(stats.recentHistoryRecords, historyFilter) {
-                when (historyFilter) {
-                    "SUCCESS" -> stats.recentHistoryRecords.filter { it.status == "success" }
-                    "PENDING" -> stats.recentHistoryRecords.filter { it.status in setOf("queued", "waiting_network", "running", "retry") }
-                    "FAILED" -> stats.recentHistoryRecords.filter { it.status in setOf("failed", "unknown") }
-                    else -> stats.recentHistoryRecords
-                }
+            val filteredRecords = if (historyFilter == "ALL") stats.recentHistoryRecords.take(20)
+                else stats.todayForwardingRecords[historyFilter].orEmpty()
+            val selectedTotal = when (historyFilter) {
+                "SUCCESS" -> stats.todayForwardSuccessCount
+                "PENDING" -> stats.todayForwardPendingCount
+                "FAILED" -> stats.todayForwardFailedCount
+                "UNKNOWN" -> stats.todayForwardUnknownCount
+                else -> null
             }
             val filterLabel = when (historyFilter) {
-                "SUCCESS" -> "仅成功"
-                "PENDING" -> "仅队列"
-                "FAILED" -> "仅失败/未知"
+                "SUCCESS" -> "今日成功"
+                "PENDING" -> "今日队列"
+                "FAILED" -> "今日失败"
+                "UNKNOWN" -> "今日结果未知"
                 else -> null
             }
 
@@ -657,7 +666,13 @@ fun DashboardContent(
                             color = if (filteredRecords.isNotEmpty()) (if (isDark) Color(0xFF1E3A5F) else Color(0xFFE8F1FF)) else Color(0xFFF3F4F6)
                         ) {
                             Text(
-                                text = if (filteredRecords.isNotEmpty()) "${filteredRecords.size} 条记录" else "暂无匹配",
+                                text = when {
+                                    selectedTotal == -1 -> "读取失败"
+                                    filteredRecords.isEmpty() -> "暂无匹配"
+                                    selectedTotal != null && selectedTotal > filteredRecords.size ->
+                                        "显示 ${filteredRecords.size} / $selectedTotal 条"
+                                    else -> "${filteredRecords.size} 条记录"
+                                },
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = if (filteredRecords.isNotEmpty()) GatewayBlue else TextSecondary,
@@ -672,7 +687,9 @@ fun DashboardContent(
 
                     if (filteredRecords.isEmpty()) {
                         Text(
-                            text = if (historyFilter == "ALL") {
+                            text = if (selectedTotal == -1) {
+                                "今日明细读取失败，请刷新。"
+                            } else if (historyFilter == "ALL") {
                                 "暂无近期转发流水（通道测试和实际转发的处理记录显示在这里；收到的短信请到信息页查看）"
                             } else {
                                 "当前筛选条件下暂无记录，点击上方「$filterLabel ✕」恢复全部。"
@@ -682,7 +699,7 @@ fun DashboardContent(
                             modifier = Modifier.padding(vertical = 4.dp)
                         )
                     } else {
-                        filteredRecords.take(20).forEach { record ->
+                        filteredRecords.forEach { record ->
                             val statusColor = when (record.status) {
                                 "success" -> GatewayGreen
                                 "failed" -> GatewayRed

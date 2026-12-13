@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.fossify.messages.compatibility.CompatibilityManager
 import org.fossify.messages.extensions.getMessagesDB
+import org.fossify.messages.forwarding.DashboardForwardingFilter
 import org.fossify.messages.forwarding.ForwardingHistoryStore
 import org.fossify.messages.models.ForwardingShadowDelivery
 import org.fossify.messages.models.RecoveryRecordEntity
@@ -46,15 +47,10 @@ class DashboardDataRepository(private val context: Context) {
         // Use the same actual lifecycle records as the history list. Shadow observation
         // may be disabled or incomplete and must not be presented as business totals.
         val historyStore = ForwardingHistoryStore(context)
-        val counts = try { historyStore.countsBetween(startOfDay, endOfDay) }
+        val todayForwarding = try { historyStore.dashboardWindow(startOfDay, endOfDay, limit = 20) }
         catch (e: kotlinx.coroutines.CancellationException) { throw e }
-        catch (e: Exception) { failures.add("转发统计"); null }
-        val forwardSuccessCount = counts?.get(ForwardingHistoryStore.STATUS_SUCCESS) ?: if (counts == null) -1 else 0
-        val forwardFailedCount = counts?.get(ForwardingHistoryStore.STATUS_FAILED) ?: if (counts == null) -1 else 0
-        val forwardPendingCount = if (counts == null) -1 else listOf(
-            ForwardingHistoryStore.STATUS_QUEUED, ForwardingHistoryStore.STATUS_RUNNING,
-            ForwardingHistoryStore.STATUS_RETRY, ForwardingHistoryStore.STATUS_WAITING_NETWORK
-        ).sumOf { counts[it] ?: 0 }
+        catch (e: Exception) { failures.add("转发统计及明细"); null }
+        fun forwardCount(filter: DashboardForwardingFilter) = todayForwarding?.counts?.get(filter) ?: -1
 
         // 3. Outbox 健康
         val pendingOutboxCount = count("待发队列统计") { db.OutboxTaskDao().getPendingTaskCount() }
@@ -91,9 +87,9 @@ class DashboardDataRepository(private val context: Context) {
             todaySuccessCount = successSendCount,
             todayFailedSendCount = failedSendCount,
             todayUnknownCount = unknownSendCount,
-            todayForwardSuccessCount = forwardSuccessCount,
-            todayForwardFailedCount = forwardFailedCount,
-            todayForwardPendingCount = forwardPendingCount,
+            todayForwardSuccessCount = forwardCount(DashboardForwardingFilter.SUCCESS),
+            todayForwardFailedCount = forwardCount(DashboardForwardingFilter.FAILED),
+            todayForwardPendingCount = forwardCount(DashboardForwardingFilter.PENDING),
             pendingOutboxCount = pendingOutboxCount,
             retryOutboxCount = retryOutboxCount,
             failedOutboxCount = failedOutboxCount,
@@ -108,6 +104,8 @@ class DashboardDataRepository(private val context: Context) {
             isDefaultSmsApp = isDefaultSms,
             brandTips = brandTips,
             recentHistoryRecords = historyRecords,
+            todayForwardUnknownCount = forwardCount(DashboardForwardingFilter.UNKNOWN),
+            todayForwardingRecords = todayForwarding?.records?.mapKeys { it.key.name }.orEmpty(),
             lastUpdated = System.currentTimeMillis()
         )
     }

@@ -131,6 +131,15 @@ class UIArchitectureTest {
         assertTrue(stats.todaySentCount >= 1)
         assertTrue(stats.pendingOutboxCount >= 1)
         assertEquals(baseline + 1, stats.todayForwardSuccessCount)
+        val visibleIds = stats.todayForwardingRecords.getValue("SUCCESS").map { it.recordId }
+        assertTrue(actual in visibleIds)
+        assertTrue(synthetic !in visibleIds)
+
+        val unknown = history.registerQueued("qa-unknown-$deliveryId", "qa", "example", "test", now, -1, isTest = false)
+        history.markUnknown(unknown, "Emulated unknown receipt; no send")
+        val detail = getDashboardStatsUseCase()
+        assertTrue(detail.todayForwardingRecords.getValue("UNKNOWN").any { it.recordId == unknown })
+        assertTrue(detail.todayForwardingRecords.getValue("FAILED").none { it.recordId == unknown })
     }
 
     @Test
