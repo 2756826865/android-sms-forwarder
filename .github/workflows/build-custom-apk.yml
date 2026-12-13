@@ -178,19 +178,24 @@ jobs:
             echo "::error::Tag $tag points to $existing_tag_sha, not $GITHUB_SHA. Not replacing published assets; the signed APK remains in Actions artifacts. Bump VERSION_NAME for a new release."
             exit 1
           fi
+          notes="docs/release-$version.md"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$tag" "$apk" "$checksum" \
               --repo "$GITHUB_REPOSITORY" \
               --clobber
             echo "Release $tag assets replaced with build from $GITHUB_SHA."
+            if [ -f "$notes" ]; then
+              gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --notes-file "$notes"
+            fi
           else
+            # Attach curated notes in the creation request, so the first public view is complete.
+            notes_args=(--generate-notes)
+            if [ -f "$notes" ]; then
+              notes_args=(--notes-file "$notes")
+            fi
             gh release create "$tag" "$apk" "$checksum" \
               --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" \
               --title "短信转发器 $version" \
-              --generate-notes
-          fi
-          notes="docs/release-$version.md"
-          if [ -f "$notes" ]; then
-            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --notes-file "$notes"
+              "${notes_args[@]}"
           fi
