@@ -17,7 +17,7 @@ androidx-lifecycleprocess = "2.10.0"
 androidx-documentfile = "1.1.0"
 androidx-work = "2.11.0"
 okhttp = "4.12.0"
-larkOapi = "2.8.5"
+larkOapi = "2.9.0"
 #Eventbus
 eventbus = "3.3.1"
 #Room
